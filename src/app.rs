@@ -1018,7 +1018,6 @@ impl UndoStamp {
 struct Undo {
     before: crate::caret::Word,
     replacement: String,
-    mode: crate::caret::ReadMode,
     layout: HKL,
     foreground: isize,
     stamp: UndoStamp,
@@ -1080,7 +1079,17 @@ unsafe fn handle_action(
     {
         return Ok(false);
     }
-    if PAUSED.load(Ordering::Relaxed) || !process_allowed(foreground) {
+    let password = || {
+        automation
+            .GetFocusedElement()
+            .and_then(|element| element.CurrentIsPassword())
+            .map(|value| value.as_bool())
+    };
+    if PAUSED.load(Ordering::Relaxed)
+        || !process_allowed(foreground)
+        || is_sensitive_native_focus(request.focus)
+        || password() == Ok(true)
+    {
         *undo = None;
         return Ok(false);
     }
@@ -1152,8 +1161,11 @@ unsafe fn handle_action(
             && previous.foreground == request.foreground
             && TRACK_MOUSE.load(Ordering::Relaxed)
         {
-            if let Some(after) =
-                crate::caret::read_word_mode(automation, foreground, previous.mode)?
+            if let Some(after) = crate::caret::read_word_mode(
+                automation,
+                foreground,
+                ReadMode::Suffix(previous.replacement.chars().count()),
+            )?
             {
                 if previous
                     .before
@@ -1170,13 +1182,15 @@ unsafe fn handle_action(
                     }
                     let before_txt = previous.before.text.clone();
                     let repl_txt = previous.replacement.clone();
-                    emit_replacement(
+                    if !emit_replacement(
                         foreground,
                         request.focus,
                         &after,
                         &before_txt,
                         Some(previous.layout),
-                    );
+                    ) {
+                        return Ok(false);
+                    }
                     if let Some(mut state) = OPTIONS.get().and_then(|s| s.lock().ok()) {
                         let tgt = hkl_to_target(previous.layout).unwrap_or(Target::English);
                         let tbl = state
@@ -1231,11 +1245,39 @@ unsafe fn handle_action(
     let (cand_layouts, layout_mode) = candidate_layouts_snapshot(original_layout.0 as isize);
     let auto_detect_all = layout_mode == ThaiLayout::Auto && !request.automatic;
 
-    if let Some((word, mode)) = found_word {
+    if let Some((mut word, mode)) = found_word {
         if request.permits_text(&word.text) {
-            if let Some((replacement, target, matched_table)) =
+            let phrase = if !request.automatic && mode != ReadMode::Selected {
+                crate::caret::read_word_mode(automation, foreground, ReadMode::Context)
+                    .ok()
+                    .flatten()
+                    .and_then(|context| {
+                        let (span, replacement, layout) = crate::detector::manual_english_phrase(
+                            &context.text,
+                            &cand_layouts,
+                            auto_detect_all,
+                        )?;
+                        if !span.ends_with(&word.text) {
+                            return None;
+                        }
+                        let suffix = crate::caret::read_word_mode(
+                            automation,
+                            foreground,
+                            ReadMode::Suffix(span.chars().count()),
+                        )
+                        .ok()??;
+                        (suffix.text == span).then_some((suffix, replacement, layout))
+                    })
+            } else {
+                None
+            };
+            let conversion = if let Some((suffix, replacement, layout)) = phrase {
+                word = suffix;
+                Some((replacement, Target::English, layout))
+            } else {
                 convert_manual_smart(&word.text, &cand_layouts, auto_detect_all)
-            {
+            };
+            if let Some((replacement, target, matched_table)) = conversion {
                 let layout = target_layout_preferred(target, matched_table.hkl);
                 if process_allowed(foreground)
                     && EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
@@ -1243,6 +1285,7 @@ unsafe fn handle_action(
                     && word.select_if_unchanged(automation, foreground).unwrap_or(false)
                     && EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
                     && GetForegroundWindow() == foreground
+                    && input_focus(foreground) == request.focus
                 {
                     let orig_text = word.text.clone();
                     if emit_replacement(foreground, request.focus, &word, &replacement, layout) {
@@ -1268,7 +1311,6 @@ unsafe fn handle_action(
                             *undo = Some(Undo {
                                 before: word,
                                 replacement,
-                                mode,
                                 layout: original_layout,
                                 foreground: request.foreground,
                                 stamp: UndoStamp {
@@ -1282,10 +1324,17 @@ unsafe fn handle_action(
                 }
             }
         }
+        // A stale or unselectable range must not fall through to blind Backspace events.
+        return Ok(false);
     }
 
     // 4. Universal Manual Fallback: Live TypingBuffer -> Clipboard-Preserving Selection!
-    if !request.automatic {
+    if !request.automatic
+        && EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
+        && GetForegroundWindow() == foreground
+        && input_focus(foreground) == request.focus
+        && password() == Ok(false)
+    {
         let buf_candidate = OPTIONS
             .get()
             .and_then(|s| s.lock().ok())
@@ -1297,7 +1346,11 @@ unsafe fn handle_action(
             {
                 let before_hkl = original_layout;
                 let inputs = build_backspace_and_unicode(backspaces, &replacement);
-                if send(&inputs) {
+                if EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
+                    && GetForegroundWindow() == foreground
+                    && input_focus(foreground) == request.focus
+                    && send(&inputs)
+                {
                     if let Some(layout) = target_layout_preferred(target, matched_table.hkl) {
                         request_layout_switch(foreground, request.focus, layout);
                     }
@@ -1336,7 +1389,11 @@ unsafe fn handle_action(
                     convert_manual_smart(&selected_text, &cand_layouts, true)
                 {
                     let inputs = build_backspace_and_unicode(0, &replacement);
-                    if send(&inputs) {
+                    if EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
+                        && GetForegroundWindow() == foreground
+                        && input_focus(foreground) == request.focus
+                        && send(&inputs)
+                    {
                         if let Some(layout) = target_layout_preferred(target, matched_table.hkl) {
                             request_layout_switch(foreground, request.focus, layout);
                         }
@@ -2187,6 +2244,7 @@ mod tests {
             });
             let cases = [
                 ("prefix c]h;", 0, false, "prefix แล้ว", true),
+            ("Hello ทั ืฟทำ รห", 0, false, "Hello my name is", true),
                 ("แล้ว", 0, false, "c]h;", true),
                 ("hello", 0, false, "้ำสสน", true),
                 ("้ำสสน", 0, false, "hello", true),

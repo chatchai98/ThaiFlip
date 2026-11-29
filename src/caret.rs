@@ -9,6 +9,7 @@ use windows::{
 };
 
 const MAX_WORD: usize = 512;
+const MANUAL_CONTEXT: usize = 80;
 const EM_GETSEL_MSG: u32 = 0x00B0;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const EM_REPLACESEL_MSG: u32 = 0x00C2;
@@ -18,6 +19,8 @@ pub enum ReadMode {
     Selected,
     Current,
     Completed,
+    Context,
+    Suffix(usize),
 }
 
 pub unsafe fn native_message(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<usize> {
@@ -114,6 +117,18 @@ pub unsafe fn native_word(hwnd: HWND) -> Option<(Vec<u16>, usize, String)> {
 }
 
 fn token(prefix: &str, mode: ReadMode) -> Option<&str> {
+    if let ReadMode::Suffix(count) = mode {
+        let (start, _) = prefix.char_indices().rev().nth(count.checked_sub(1)?)?;
+        return Some(&prefix[start..]);
+    }
+    if mode == ReadMode::Context {
+        let line = prefix.rsplit(['\r', '\n', '\t']).next()?;
+        if let Some((index, _)) = line.char_indices().rev().nth(MANUAL_CONTEXT) {
+            // The leading word may have been cut off at the context limit.
+            return line[index..].split_once(' ').map(|(_, suffix)| suffix);
+        }
+        return Some(line);
+    }
     if mode == ReadMode::Selected {
         return (!prefix.trim().is_empty() && prefix.chars().count() <= MAX_WORD).then_some(prefix);
     }
@@ -537,6 +552,44 @@ pub unsafe fn read_word_mode(
     if !selected.GetText(1)?.is_empty() {
         return Ok(None);
     }
+    if matches!(mode, ReadMode::Context | ReadMode::Suffix(_)) {
+        let limit = match mode {
+            ReadMode::Suffix(count) => count,
+            _ => MANUAL_CONTEXT + 1,
+        };
+        let mut range = selected.Clone()?;
+        range.MoveEndpointByUnit(
+            TextPatternRangeEndpoint_Start,
+            TextUnit_Character,
+            -(limit as i32),
+        )?;
+        let context = range.GetText(-1)?.to_string();
+        let Some(text) = token(&context, mode).filter(|text| !text.is_empty()) else {
+            return Ok(None);
+        };
+        if text != context {
+            range = range.FindText(&BSTR::from(text), true, false)?;
+        }
+        if range.GetText(-1)?.to_string() != text
+            || range.CompareEndpoints(
+                TextPatternRangeEndpoint_End,
+                &selected,
+                TextPatternRangeEndpoint_Start,
+            )? != 0
+        {
+            return Ok(None);
+        }
+        return Ok(Some(Word {
+            mode,
+            text: text.to_owned(),
+            focused: Some(focused),
+            selection: Selection::Accessible {
+                pattern,
+                selected,
+                range,
+            },
+        }));
+    }
     let mut range = selected.Clone()?;
     let mut text = String::new();
     if mode == ReadMode::Completed {
@@ -604,6 +657,107 @@ pub unsafe fn read_word_mode(
 #[cfg(test)]
 mod history_tests {
     use super::*;
+
+    #[test]
+    fn manual_conversion_fixes_wrong_layout_phrase_after_hello() {
+        unsafe {
+            let before = "Hello ทั ืฟทำ รห";
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("EDIT"),
+                windows::core::w!("Hello ทั ืฟทำ รห"),
+                WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                0,
+                0,
+                250,
+                40,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let caret = before.encode_utf16().count();
+            native_message(hwnd, EM_SETSEL_MSG, caret, caret as isize).unwrap();
+            let (_, _, _, context) = native_word_mode(hwnd, ReadMode::Context).unwrap();
+            let (span, replacement, _) = crate::detector::manual_english_phrase(
+                &context,
+                &[crate::convert::LayoutTable::kedmanee()],
+                true,
+            )
+            .unwrap();
+            let (snapshot, start, end, word) =
+                native_word_mode(hwnd, ReadMode::Suffix(span.chars().count())).unwrap();
+            assert_eq!(word, span);
+            native_message(hwnd, EM_SETSEL_MSG, start, end as isize).unwrap();
+            assert!(replace_native_selection(hwnd, &replacement));
+            let (actual, position) = native_snapshot(hwnd).unwrap();
+            assert_eq!(
+                native_after(&snapshot, end, end - start, &replacement),
+                Some((actual.clone(), position))
+            );
+            let (_, undo_start, undo_end, undo_word) =
+                native_word_mode(hwnd, ReadMode::Suffix(replacement.chars().count())).unwrap();
+            assert_eq!(undo_word, replacement);
+            native_message(hwnd, EM_SETSEL_MSG, undo_start, undo_end as isize).unwrap();
+            assert!(replace_native_selection(hwnd, &word));
+            let (restored, _) = native_snapshot(hwnd).unwrap();
+            let _ = DestroyWindow(hwnd);
+            let actual = String::from_utf16(&actual).unwrap();
+            assert!(actual.starts_with("Hello "), "{actual:?}");
+            assert_eq!(actual, "Hello my name is");
+            assert_eq!(String::from_utf16(&restored).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn backspaces_for_a_thai_word_preserve_its_prefix_in_richedit() {
+        unsafe {
+            let library = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!(
+                "Msftedit.dll"
+            ))
+            .unwrap();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("RICHEDIT50W"),
+                windows::core::w!(""),
+                WINDOW_STYLE(ES_MULTILINE as u32),
+                0,
+                0,
+                250,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut results = Vec::new();
+            for (prefix, word) in [
+                ("Hello ", "ทั"),
+                ("Hello ทั ", "ืฟทำ"),
+                ("Hello ทั ืฟทำ ", "รห"),
+            ] {
+                let before = format!("{prefix}{word}");
+                let text: Vec<u16> = before.encode_utf16().chain(Some(0)).collect();
+                SetWindowTextW(hwnd, windows::core::PCWSTR(text.as_ptr())).unwrap();
+                let caret = text.len() - 1;
+                native_message(hwnd, EM_SETSEL_MSG, caret, caret as isize).unwrap();
+                for _ in word.chars() {
+                    native_message(hwnd, WM_KEYDOWN, VK_BACK.0 as usize, 0).unwrap();
+                    native_message(hwnd, WM_CHAR, VK_BACK.0 as usize, 0).unwrap();
+                    native_message(hwnd, WM_KEYUP, VK_BACK.0 as usize, 0).unwrap();
+                }
+                let (actual, _) = native_snapshot(hwnd).unwrap();
+                results.push((prefix, String::from_utf16(&actual).unwrap()));
+            }
+            let _ = DestroyWindow(hwnd);
+            let _ = windows::Win32::Foundation::FreeLibrary(library);
+            for (expected, actual) in results {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn native_completed_word_and_long_input_use_real_edit_selection() {

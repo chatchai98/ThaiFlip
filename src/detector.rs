@@ -648,6 +648,51 @@ pub fn detect_live_multi<'a>(
     best.map(|(r, t, l, _)| (r, t, l))
 }
 
+pub fn manual_english_phrase<'a>(
+    context: &'a str,
+    layouts: &[LayoutTable],
+    all_thai_layouts: bool,
+) -> Option<(&'a str, String, LayoutTable)> {
+    let before = context.trim_end_matches(' ');
+    let builtins = [
+        LayoutTable::kedmanee(),
+        LayoutTable::pattachote(),
+        LayoutTable::manoonchai(),
+    ];
+    let extra = if all_thai_layouts { &builtins[..] } else { &[] };
+    let mut best: Option<(&str, String, LayoutTable)> = None;
+    for layout in layouts.iter().chain(extra) {
+        let mut start = before.len();
+        let mut count = 0;
+        for word in before.rsplit(' ') {
+            if word.is_empty() || is_known_thai_compound(word) {
+                break;
+            }
+            let Some((converted, Target::English)) = layout.convert(word) else {
+                break;
+            };
+            if !converted.bytes().all(|b| b.is_ascii_alphabetic())
+                || !is_known_english_fast(&converted)
+            {
+                break;
+            }
+            count += 1;
+            start -= word.len();
+            if start > 0 {
+                start -= 1; // Keep the space that can share a grapheme with a leading Thai mark.
+            }
+        }
+        let span = &context[start..];
+        if count >= 2
+            && best.as_ref().is_none_or(|(previous, _, _)| span.len() > previous.len())
+        {
+            let (replacement, _) = layout.convert(span)?;
+            best = Some((span, replacement, layout.clone()));
+        }
+    }
+    best
+}
+
 /// Smart manual conversion: uses primary layout(s), and in Auto mode also recognizes known words
 /// typed on Kedmanee, Pattachote, or Manoonchai even if only one layout is installed locally!
 pub fn convert_manual_smart(
@@ -863,6 +908,16 @@ fn suspicious(
 mod tests {
     use super::*;
     use crate::convert::convert;
+
+    #[test]
+    fn manual_phrase_preserves_known_thai_and_spaces() {
+        let layouts = [LayoutTable::kedmanee()];
+        let (span, replacement, _) =
+            manual_english_phrase("สวัสดี ทั ืฟทำ รห ", &layouts, false).unwrap();
+        assert_eq!(span, " ทั ืฟทำ รห ");
+        assert_eq!(replacement, " my name is ");
+        assert!(manual_english_phrase("Hello รห", &layouts, false).is_none());
+    }
 
     #[test]
     fn manual_is_not_dictionary_gated_and_auto_keeps_the_delimiter() {

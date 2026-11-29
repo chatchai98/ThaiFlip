@@ -453,6 +453,7 @@ impl KeyEngine {
     ) {
         self.buffer.sync_window(window);
         let trimmed = replacement.trim_end_matches(' ');
+        let trimmed = trimmed.rsplit(char::is_whitespace).next().unwrap_or_default();
         if replacement.ends_with(' ') {
             self.buffer.word.clear();
             self.buffer.completed = (!trimmed.is_empty()).then(|| trimmed.to_owned());
