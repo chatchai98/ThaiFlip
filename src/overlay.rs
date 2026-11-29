@@ -333,19 +333,24 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let mut bounds = RECT::default();
             let _ = GetClientRect(hwnd, &mut bounds);
             let brush = CreateSolidBrush(if warning {
-                COLORREF(0x00C7EEFF)
+                COLORREF(0x00F2FBF8) // Soft Mint-Teal tint (#F8FBF2 / #DDFBF5)
             } else {
-                COLORREF(0x00312218)
+                COLORREF(0x00432C15) // ThaiFlip Deep Ocean Navy (#152C43)
             });
             FillRect(dc, &bounds, brush);
             let _ = DeleteObject(brush.into());
+            if warning {
+                let border = CreateSolidBrush(COLORREF(0x00B6CCA0));
+                FrameRect(dc, &bounds, border);
+                let _ = DeleteObject(border.into());
+            }
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(
                 dc,
                 if warning {
-                    COLORREF(0x00192842)
+                    COLORREF(0x003D2710)
                 } else {
-                    COLORREF(0x00F6F3ED)
+                    COLORREF(0x00FBFAF4)
                 },
             );
             let dpi = GetDpiForWindow(hwnd).max(96);

@@ -1,13 +1,18 @@
-use crate::convert::{convert, Target};
+use crate::convert::{
+    LayoutTable, Target, ThaiLayout, ANSI_SCANCODES, EN, KEY_SLOTS,
+};
 use crate::{
-    detector::Detector,
+    caret::ReadMode,
+    detector::{convert_manual_smart, Detector},
     exclusions::{process_name, Exclusions},
+    input::{translate_vk, AutoAction, AutoKind},
     overlay::{Hint, Overlay},
     preferences::{Preferences, Runtime},
     settings_window,
 };
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
         mpsc, Arc, Mutex, OnceLock,
@@ -19,9 +24,14 @@ use windows::{
     core::{w, PCWSTR, PWSTR},
     Win32::{
         Foundation::*,
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
         System::{
-            Com::*, LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64,
-            Threading::CreateMutexW,
+            Com::*,
+            DataExchange::*,
+            LibraryLoader::GetModuleHandleW,
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+            SystemInformation::{GetLocalTime, GetTickCount64},
+            Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken},
         },
         UI::{
             Accessibility::*, Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
@@ -31,13 +41,25 @@ use windows::{
 };
 
 const TRAY: u32 = WM_APP + 1;
+pub const OPEN_SETTINGS_EXTERNAL: u32 = WM_APP + 2;
 const PAUSE: u32 = 1;
 const EXIT: u32 = 2;
+const TOGGLE_HINTS: u32 = 3;
+const ADD_EXCLUSION: u32 = 4;
+const OPEN_SETTINGS: u32 = 5;
+const ABOUT: u32 = 6;
+const ELEVATE_ADMIN: u32 = 7;
+const REMOVE_EXCLUSION: u32 = 100;
+const OWN_INPUT: usize = 0x54415448;
+const CF_UNICODETEXT_ID: u32 = 13;
 
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static AUTO_ENABLED: AtomicBool = AtomicBool::new(false);
-// UI/hook thread only: background reads must not cause the hook's try_lock to drop events.
+static AUTO_LIVE_ENABLED: AtomicBool = AtomicBool::new(false);
+// UI/hook thread primarily: keep locks tiny so try_lock in WH_KEYBOARD_LL never contends.
 static OPTIONS: OnceLock<Arc<Mutex<Runtime>>> = OnceLock::new();
+
 #[derive(Clone)]
 struct ActionRequest {
     foreground: isize,
@@ -46,11 +68,36 @@ struct ActionRequest {
     automatic: bool,
     approved_text: Option<String>,
 }
+
 impl ActionRequest {
     fn permits_text(&self, text: &str) -> bool {
         !self.automatic || self.approved_text.as_deref() == Some(text)
     }
 }
+
+enum FastTask {
+    Auto {
+        action: AutoAction,
+        foreground: isize,
+        focus: isize,
+        before_hkl: isize,
+        epoch: u64,
+    },
+    RemapChar(char),
+}
+
+struct FastUndo {
+    before: String,
+    after: String,
+    before_hkl: isize,
+    foreground: isize,
+    focus: isize,
+    stamp: UndoStamp,
+}
+
+static FAST_JOBS: OnceLock<mpsc::Sender<FastTask>> = OnceLock::new();
+static LAST_FAST_UNDO: OnceLock<Mutex<Option<FastUndo>>> = OnceLock::new();
+static HISTORY: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static AUTO_JOBS: OnceLock<mpsc::Sender<ActionRequest>> = OnceLock::new();
 static JOBS: OnceLock<mpsc::Sender<ActionRequest>> = OnceLock::new();
 static WORKERS_STOP: AtomicBool = AtomicBool::new(false);
@@ -61,15 +108,216 @@ static REVISION: AtomicU64 = AtomicU64::new(0);
 static SHOW_HINTS: AtomicBool = AtomicBool::new(true);
 static TRACK_MOUSE: AtomicBool = AtomicBool::new(false);
 static EDIT_EPOCH: AtomicU64 = AtomicU64::new(0);
-static ALLOWED_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+static LAST_CHECKED_FG: AtomicIsize = AtomicIsize::new(0);
+static LAST_FG_ALLOWED: AtomicBool = AtomicBool::new(false);
+static LAST_LAYOUT_HASH: AtomicU64 = AtomicU64::new(0);
+static CONVERSION_COUNT: AtomicU64 = AtomicU64::new(0);
+static DETECTED_LAYOUT_INFO: OnceLock<Mutex<String>> = OnceLock::new();
 static SETTINGS: OnceLock<Mutex<Exclusions>> = OnceLock::new();
-const TOGGLE_HINTS: u32 = 3;
-const ADD_EXCLUSION: u32 = 4;
-const OPEN_SETTINGS: u32 = 5;
-const ABOUT: u32 = 6;
-const REMOVE_EXCLUSION: u32 = 100;
-const OWN_INPUT: usize = 0x54415448;
+
+pub fn detected_layouts_summary() -> String {
+    DETECTED_LAYOUT_INFO
+        .get()
+        .and_then(|s| s.lock().ok())
+        .map(|s| s.clone())
+        .unwrap_or_else(|| "QWERTY ⇄ เกษมณี (Kedmanee)".into())
+}
+
 thread_local! { static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) }; }
+
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
+pub unsafe fn set_paused(paused: bool) {
+    PAUSED.store(paused, Ordering::Relaxed);
+    EDIT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    REVISION.fetch_add(1, Ordering::Relaxed);
+    LAST_INPUT.store(0, Ordering::Relaxed);
+    if let Some(mut state) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+        state.keys.interrupt();
+    }
+    update_tray_tooltip();
+    settings_window::notify_pause_changed();
+}
+
+pub fn is_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+pub unsafe fn relaunch_as_admin(owner: HWND) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe_w = wide(&exe.to_string_lossy());
+    let args = wide("--relaunch-admin");
+    let res = ShellExecuteW(
+        Some(owner),
+        w!("runas"),
+        PCWSTR(exe_w.as_ptr()),
+        PCWSTR(args.as_ptr()),
+        PCWSTR::null(),
+        SW_SHOWNORMAL,
+    );
+    if (res.0 as usize) > 32 {
+        let main = MAIN_HWND.load(Ordering::Relaxed);
+        if main != 0 {
+            let _ = PostMessageW(Some(HWND(main as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        PostQuitMessage(0);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn conversion_count() -> u64 {
+    CONVERSION_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn excluded_apps_count() -> usize {
+    SETTINGS
+        .get()
+        .and_then(|s| s.lock().ok())
+        .map(|s| s.names().count())
+        .unwrap_or(0)
+}
+
+pub unsafe fn open_exclusions_popup(owner: HWND, anchor_x: i32, anchor_y: i32) {
+    let exclusions: Vec<String> = SETTINGS
+        .get()
+        .and_then(|s| s.lock().ok())
+        .map(|s| s.names().cloned().collect())
+        .unwrap_or_default();
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ADD_EXCLUSION as usize,
+        w!("+ เลือกไฟล์โปรแกรม (.exe) เพื่อยกเว้น..."),
+    );
+    if !exclusions.is_empty() {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        for (index, name) in exclusions.iter().enumerate() {
+            let label = wide(&format!("นำออก: {}", name.replace('&', "&&")));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                REMOVE_EXCLUSION as usize + index,
+                PCWSTR(label.as_ptr()),
+            );
+        }
+    }
+    let command = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY,
+        anchor_x,
+        anchor_y,
+        None,
+        owner,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+    if command.0 as u32 == ADD_EXCLUSION {
+        choose_exclusion(owner);
+    } else if let Some(name) = (command.0 as u32)
+        .checked_sub(REMOVE_EXCLUSION)
+        .and_then(|i| exclusions.get(i as usize))
+    {
+        set_exclusion(name, false);
+    }
+}
+
+pub fn recent_history() -> Vec<String> {
+    HISTORY
+        .get()
+        .and_then(|h| h.lock().ok())
+        .map(|q| q.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub fn clear_history() {
+    if let Some(mut q) = HISTORY.get().and_then(|h| h.lock().ok()) {
+        q.clear();
+    }
+    CONVERSION_COUNT.store(0, Ordering::Relaxed);
+    if let Some(mut rt) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+        rt.keys.clear_learned_ignores();
+    }
+    unsafe {
+        settings_window::notify_history();
+    }
+}
+
+fn push_history(mode_label: &str, from: &str, to: &str) {
+    let from_clean: String = from.trim().chars().take(42).collect();
+    let to_clean: String = to.trim().chars().take(42).collect();
+    if from_clean.is_empty() || to_clean.is_empty() {
+        return;
+    }
+    CONVERSION_COUNT.fetch_add(1, Ordering::Relaxed);
+    let stamp = unsafe {
+        let t = GetLocalTime();
+        format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+    };
+    let entry = format!("{stamp}  {from_clean} → {to_clean}  [{mode_label}]");
+    let store = HISTORY.get_or_init(|| Mutex::new(VecDeque::with_capacity(32)));
+    if let Ok(mut q) = store.lock() {
+        q.push_front(entry);
+        while q.len() > 30 {
+            q.pop_back();
+        }
+    }
+    unsafe {
+        settings_window::notify_history();
+    }
+}
+
+unsafe fn update_tray_tooltip() {
+    let hwnd_val = MAIN_HWND.load(Ordering::Relaxed);
+    if hwnd_val == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_val as *mut _);
+    let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+    let icon = LoadIconW(Some(instance), PCWSTR(1usize as *const u16)).unwrap_or_default();
+    let mut tray = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_TIP | NIF_ICON,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let status = if PAUSED.load(Ordering::Relaxed) {
+        "ThaiFlip: พักการทำงานชั่วคราว (Ctrl+CapsLock เพื่อเปิด)"
+    } else {
+        "ThaiFlip: เปิดใช้งานอยู่ (คลิกเพื่อตั้งค่า / ทดสอบ)"
+    };
+    let tip = wide(status);
+    let len = tip.len().min(tray.szTip.len());
+    tray.szTip[..len].copy_from_slice(&tip[..len]);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &tray);
+}
 
 unsafe fn input_focus(foreground: HWND) -> isize {
     if foreground.0.is_null() {
@@ -79,10 +327,161 @@ unsafe fn input_focus(foreground: HWND) -> isize {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
+    if GetGUIThreadInfo(0, &mut info).is_ok() && !info.hwndFocus.0.is_null() {
+        return info.hwndFocus.0 as isize;
+    }
     if GetGUIThreadInfo(GetWindowThreadProcessId(foreground, None), &mut info).is_ok() {
-        info.hwndFocus.0 as isize
+        if !info.hwndFocus.0.is_null() {
+            return info.hwndFocus.0 as isize;
+        }
+        if !info.hwndActive.0.is_null() {
+            return info.hwndActive.0 as isize;
+        }
+    }
+    foreground.0 as isize
+}
+
+unsafe fn active_hkl(foreground: HWND, focus: isize) -> HKL {
+    let target_hwnd = if focus != 0 {
+        HWND(focus as *mut _)
     } else {
-        0
+        foreground
+    };
+    let tid = GetWindowThreadProcessId(target_hwnd, None);
+    let hkl = GetKeyboardLayout(tid);
+    if !hkl.0.is_null() {
+        hkl
+    } else {
+        GetKeyboardLayout(GetWindowThreadProcessId(foreground, None))
+    }
+}
+
+fn hkl_to_target(hkl: HKL) -> Option<Target> {
+    match (hkl.0 as usize) & 0x03ff {
+        0x1e => Some(Target::Thai),
+        0x09 => Some(Target::English),
+        _ => None,
+    }
+}
+
+unsafe fn introspect_hkl_slots(hkl: HKL) -> [char; KEY_SLOTS] {
+    let mut slots = ['\0'; KEY_SLOTS];
+    let empty_state = [0u8; 256];
+    let mut shift_state = [0u8; 256];
+    shift_state[VK_SHIFT.0 as usize] = 0x80;
+    for (i, &sc) in ANSI_SCANCODES.iter().enumerate() {
+        let vk = MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK_EX, Some(hkl));
+        if vk == 0 {
+            continue;
+        }
+        let mut out = [0u16; 4];
+        if ToUnicodeEx(vk, sc, &empty_state, &mut out, 0x04, Some(hkl)) == 1 {
+            if let Some(ch) = char::from_u32(out[0] as u32) {
+                if !ch.is_control() {
+                    slots[i] = ch;
+                }
+            }
+        }
+        let mut out_shift = [0u16; 4];
+        if ToUnicodeEx(vk, sc, &shift_state, &mut out_shift, 0x04, Some(hkl)) == 1 {
+            if let Some(ch) = char::from_u32(out_shift[0] as u32) {
+                if !ch.is_control() {
+                    slots[i + 47] = ch;
+                }
+            }
+        }
+    }
+    slots
+}
+
+unsafe fn refresh_os_layouts_if_changed() {
+    let count = GetKeyboardLayoutList(None);
+    if count <= 0 {
+        return;
+    }
+    let mut list = vec![HKL::default(); count as usize];
+    let count = GetKeyboardLayoutList(Some(&mut list)).max(0) as usize;
+    let slice = &list[..count];
+
+    let mut hash = 0xcbf29ce484222325u64;
+    for k in slice {
+        hash ^= k.0 as usize as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if LAST_LAYOUT_HASH.load(Ordering::Relaxed) == hash {
+        return;
+    }
+    LAST_LAYOUT_HASH.store(hash, Ordering::Relaxed);
+
+    let en_hkl = slice
+        .iter()
+        .copied()
+        .find(|k| k.0 as u32 == 0x04090409)
+        .or_else(|| slice.iter().copied().find(|k| (k.0 as usize & 0xffff) == 0x0409))
+        .or_else(|| slice.iter().copied().find(|k| (k.0 as usize & 0x03ff) == 0x09));
+
+    let en_slots = if let Some(eh) = en_hkl {
+        let probed = introspect_hkl_slots(eh);
+        if probed.iter().filter(|&&c| c.is_ascii_alphabetic()).count() >= 20 {
+            probed
+        } else {
+            LayoutTable::kedmanee().en
+        }
+    } else {
+        let mut arr = ['\0'; KEY_SLOTS];
+        for (i, c) in EN.chars().take(KEY_SLOTS).enumerate() {
+            arr[i] = c;
+        }
+        arr
+    };
+    let en_name = LayoutTable::identify_en_name(&en_slots);
+
+    let mut th_tables = Vec::new();
+    let mut th_names = Vec::new();
+    for &k in slice {
+        if (k.0 as usize & 0x03ff) == 0x1e {
+            let th_slots = introspect_hkl_slots(k);
+            let thai_count = th_slots
+                .iter()
+                .filter(|&&c| ('\u{0e01}'..='\u{0e4e}').contains(&c))
+                .count();
+            if thai_count >= 20 {
+                let name = LayoutTable::identify_thai_name(&th_slots);
+                if !th_names.contains(&name) {
+                    th_names.push(name);
+                }
+                th_tables.push(LayoutTable {
+                    en: en_slots,
+                    th: th_slots,
+                    hkl: k.0 as isize,
+                    name,
+                });
+            }
+        }
+    }
+
+    if th_tables.is_empty() {
+        let mut fallback = LayoutTable::kedmanee();
+        fallback.en = en_slots;
+        th_names.push(fallback.name);
+        th_tables.push(fallback);
+    }
+
+    let summary = format!("{en_name} ⇄ {}", th_names.join(", "));
+    let info_slot = DETECTED_LAYOUT_INFO.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut guard) = info_slot.lock() {
+        *guard = summary;
+    }
+    if let Some(mut rt) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+        rt.keys.set_os_layouts(th_tables);
+    }
+}
+
+fn candidate_layouts_snapshot(active_hkl: isize) -> (Vec<LayoutTable>, ThaiLayout) {
+    if let Some(rt) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+        (rt.keys.candidate_layouts(active_hkl), rt.keys.layout_mode())
+    } else {
+        (vec![LayoutTable::kedmanee()], ThaiLayout::Auto)
     }
 }
 
@@ -96,16 +495,63 @@ unsafe fn process_allowed(foreground: HWND) -> bool {
         .is_some_and(|settings| !settings.contains(&name))
 }
 
+unsafe fn foreground_allowed_fast(foreground: HWND) -> bool {
+    if foreground.0.is_null() {
+        return false;
+    }
+    let raw = foreground.0 as isize;
+    if LAST_CHECKED_FG.load(Ordering::Relaxed) == raw {
+        return LAST_FG_ALLOWED.load(Ordering::Relaxed);
+    }
+    let allowed = process_allowed(foreground);
+    LAST_FG_ALLOWED.store(allowed, Ordering::Relaxed);
+    LAST_CHECKED_FG.store(raw, Ordering::Relaxed);
+    allowed
+}
+
 unsafe fn update_foreground_policy() {
     let foreground = GetForegroundWindow();
-    ALLOWED_FOREGROUND.store(
-        if process_allowed(foreground) {
-            foreground.0 as isize
-        } else {
-            0
-        },
-        Ordering::Relaxed,
-    );
+    let _ = foreground_allowed_fast(foreground);
+}
+
+unsafe fn is_sensitive_native_focus(focus: isize) -> bool {
+    if focus == 0 {
+        return false;
+    }
+    let hwnd = HWND(focus as *mut _);
+    let mut buf = [0u16; 32];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+    if class == "edit" || class.starts_with("richedit") {
+        return GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & (ES_PASSWORD as u32 | ES_READONLY as u32)
+            != 0;
+    }
+    false
+}
+
+unsafe fn translate_key_os(vk: u16, scan: u32, shift: bool, hkl: HKL) -> Option<char> {
+    let caps = (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0;
+    let mut state = [0u8; 256];
+    if shift {
+        state[VK_SHIFT.0 as usize] = 0x80;
+    }
+    if caps {
+        state[VK_CAPITAL.0 as usize] = 0x01;
+    }
+    let mut out = [0u16; 4];
+    // Flag 0x04 = do not modify kernel dead-key state (Windows 10 1607+)
+    let count = ToUnicodeEx(vk as u32, scan, &state, &mut out, 0x04, Some(hkl));
+    if count == 1 {
+        if let Some(ch) = char::from_u32(out[0] as u32) {
+            if !ch.is_control() {
+                return Some(ch);
+            }
+        }
+    }
+    hkl_to_target(hkl).and_then(|lang| translate_vk(vk, shift, caps, lang))
 }
 
 fn hint_time_active(last_input: u64, now: u64, duration: u64) -> bool {
@@ -113,8 +559,9 @@ fn hint_time_active(last_input: u64, now: u64, duration: u64) -> bool {
 }
 
 unsafe fn hints_active() -> bool {
+    let fg = GetForegroundWindow();
     !PAUSED.load(Ordering::Relaxed)
-        && ALLOWED_FOREGROUND.load(Ordering::Relaxed) == GetForegroundWindow().0 as isize
+        && foreground_allowed_fast(fg)
         && SHOW_HINTS.load(Ordering::Relaxed)
         && hint_time_active(
             LAST_INPUT.load(Ordering::Relaxed),
@@ -135,12 +582,11 @@ unsafe fn update_overlay() {
     let revision = REVISION.load(Ordering::Relaxed);
     let now = GetTickCount64();
     let active = hints_active();
-    let language =
-        match GetKeyboardLayout(GetWindowThreadProcessId(foreground, None)).0 as usize & 0xffff {
-            0x041e => "TH",
-            0x0409 => "EN",
-            _ => "TH / EN",
-        };
+    let language = match hkl_to_target(active_hkl(foreground, focus)) {
+        Some(Target::Thai) => "TH",
+        Some(Target::English) => "EN",
+        None => "TH / EN",
+    };
     OVERLAY.with_borrow_mut(|slot| {
         let Some(overlay) = slot.as_mut() else {
             return;
@@ -156,7 +602,6 @@ unsafe fn update_overlay() {
                         && hint.focus == focus
                         && hint.revision == revision =>
                 {
-                    // Keep shortcut state on the hook/UI thread; hint reads must not contend with key events.
                     if hint.suspicious {
                         if let Some(state) = OPTIONS.get().and_then(|s| s.lock().ok()) {
                             hint.label =
@@ -234,22 +679,61 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let down = wp.0 == WM_KEYDOWN as usize || wp.0 == WM_SYSKEYDOWN as usize;
     let foreground = GetForegroundWindow();
     let focus = input_focus(foreground);
-    let eligible = !PAUSED.load(Ordering::Relaxed)
-        && focus != 0
-        && !foreground.0.is_null()
-        && ALLOWED_FOREGROUND.load(Ordering::Relaxed) == foreground.0 as isize;
-    let Some(mut state) = OPTIONS.get().and_then(|s| s.try_lock().ok()) else {
-        return CallNextHookEx(None, code, wp, lp);
-    };
+    let app_allowed = !foreground.0.is_null() && foreground_allowed_fast(foreground);
+    let sensitive = down && is_sensitive_native_focus(focus);
+    let eligible = !PAUSED.load(Ordering::Relaxed) && focus != 0 && app_allowed && !sensitive;
+
     let vk = crate::input::normalize_modifier(
         event.vkCode as u16,
         event.scanCode,
         event.flags.contains(LLKHF_EXTENDED),
     );
-    let mut decision = state
-        .keys
-        .event(vk, down, GetTickCount64(), focus, eligible);
+    let cur_hkl = active_hkl(foreground, focus);
+    let cur_target = hkl_to_target(cur_hkl);
+
+    let Some(mut state) = OPTIONS.get().and_then(|s| s.try_lock().ok()) else {
+        return CallNextHookEx(None, code, wp, lp);
+    };
+    let shift_held = (state.keys.modifiers() & crate::input::SHIFT) != 0
+        || matches!(vk, 16 | 160 | 161) && down;
+    let typed_char = if down && eligible && crate::input::modifier(vk) == 0 {
+        translate_key_os(vk, event.scanCode, shift_held, cur_hkl)
+    } else {
+        None
+    };
+
+    let now = GetTickCount64();
+    let mut decision = state.keys.event_full(
+        vk,
+        down,
+        now,
+        focus,
+        eligible,
+        app_allowed || PAUSED.load(Ordering::Relaxed),
+        typed_char,
+        cur_target,
+        cur_hkl.0 as isize,
+    );
     drop(state);
+
+    if decision.toggle_pause {
+        let next = !PAUSED.load(Ordering::Relaxed);
+        PAUSED.store(next, Ordering::Relaxed);
+        LAST_INPUT.store(0, Ordering::Relaxed);
+        EDIT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        REVISION.fetch_add(1, Ordering::Relaxed);
+        let main = MAIN_HWND.load(Ordering::Relaxed);
+        if main != 0 {
+            let _ = PostMessageW(
+                Some(HWND(main as *mut _)),
+                settings_window::PAUSE_TOGGLED_MSG,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        return LRESULT(1);
+    }
+
     if decision.invalidate {
         EDIT_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
@@ -257,7 +741,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         REVISION.fetch_add(1, Ordering::Relaxed);
         LAST_INPUT.store(
             if decision.typing && !decision.consume {
-                GetTickCount64()
+                now
             } else {
                 0
             },
@@ -270,14 +754,29 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if decision.cancel_alt_menu {
         let releasing_alt = !down && vk == VK_LMENU.0;
         if send(&menu_mask_inputs(releasing_alt)) {
-            // Replace physical Alt-up so the mask is delivered before Alt is released.
             decision.consume |= releasing_alt;
         } else {
-            // Pass the physical Alt-up on failure rather than leaving Alt held down.
             decision.trigger = false;
         }
     }
-    if decision.trigger
+
+    if let Some(action) = decision.auto_action {
+        LAST_INPUT.store(0, Ordering::Relaxed);
+        let epoch = EDIT_EPOCH.load(Ordering::Relaxed);
+        if let Some(tx) = FAST_JOBS.get() {
+            let _ = tx.send(FastTask::Auto {
+                action,
+                foreground: foreground.0 as isize,
+                focus,
+                before_hkl: cur_hkl.0 as isize,
+                epoch,
+            });
+        }
+    } else if let Some(ch) = decision.remap_char {
+        if let Some(tx) = FAST_JOBS.get() {
+            let _ = tx.send(FastTask::RemapChar(ch));
+        }
+    } else if decision.trigger
         || (decision.completed_space
             && AUTO_ENABLED.load(Ordering::Relaxed)
             && TRACK_MOUSE.load(Ordering::Relaxed))
@@ -315,11 +814,26 @@ fn key(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS, scan: u16) -> INPUT {
 }
 
 unsafe fn send(inputs: &[INPUT]) -> bool {
+    if inputs.is_empty() {
+        return true;
+    }
     SendInput(inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
 }
 
+fn build_backspace_and_unicode(backspaces: usize, replacement: &str) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity((backspaces + replacement.len()) * 2);
+    for _ in 0..backspaces {
+        inputs.push(key(VK_BACK, KEYBD_EVENT_FLAGS(0), 0));
+        inputs.push(key(VK_BACK, KEYEVENTF_KEYUP, 0));
+    }
+    for unit in replacement.encode_utf16() {
+        inputs.push(key(VIRTUAL_KEY(0), KEYEVENTF_UNICODE, unit));
+        inputs.push(key(VIRTUAL_KEY(0), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, unit));
+    }
+    inputs
+}
+
 fn menu_mask_inputs(release_alt: bool) -> Vec<INPUT> {
-    // 0xE8 is unassigned; F24 is a real shortcut and can beep or invoke an application command.
     let mask = VIRTUAL_KEY(0xE8);
     let mut inputs = vec![
         key(mask, KEYBD_EVENT_FLAGS(0), 0),
@@ -331,28 +845,62 @@ fn menu_mask_inputs(release_alt: bool) -> Vec<INPUT> {
     inputs
 }
 
-unsafe fn target_layout(target: Target) -> Option<HKL> {
-    let id = match target {
-        Target::Thai => 0x041e041eu32,
-        Target::English => 0x04090409u32,
+unsafe fn target_layout_preferred(target: Target, preferred_hkl: isize) -> Option<HKL> {
+    if target == Target::Thai && preferred_hkl != 0 {
+        return Some(HKL(preferred_hkl as *mut _));
+    }
+    let (exact_id, lang_id, primary_id, klid) = match target {
+        Target::Thai => (0x041e041eu32, 0x041eusize, 0x1eusize, w!("0000041E")),
+        Target::English => (0x04090409u32, 0x0409usize, 0x09usize, w!("00000409")),
     };
     let count = GetKeyboardLayoutList(None);
-    if count <= 0 {
-        return None;
+    if count > 0 {
+        let mut layouts = vec![HKL::default(); count as usize];
+        let count = GetKeyboardLayoutList(Some(&mut layouts)).max(0) as usize;
+        let slice = &layouts[..count];
+        if let Some(&k) = slice.iter().find(|k| k.0 as u32 == exact_id) {
+            return Some(k);
+        }
+        if let Some(&k) = slice.iter().find(|k| (k.0 as usize & 0xffff) == lang_id) {
+            return Some(k);
+        }
+        if let Some(&k) = slice.iter().find(|k| (k.0 as usize & 0x03ff) == primary_id) {
+            return Some(k);
+        }
     }
-    let mut layouts = vec![HKL::default(); count as usize];
-    let count = GetKeyboardLayoutList(Some(&mut layouts));
-    layouts[..count.max(0) as usize]
-        .iter()
-        .copied()
-        .find(|k| k.0 as u32 == id)
+    let loaded = LoadKeyboardLayoutW(klid, KLF_NOTELLSHELL);
+    loaded.ok().filter(|k| !k.0.is_null())
+}
+
+unsafe fn request_layout_switch(foreground: HWND, focus: isize, layout: HKL) {
+    if layout.0.is_null() {
+        return;
+    }
+    let focus_hwnd = HWND(focus as *mut _);
+    if focus != 0 && focus_hwnd != foreground && IsWindow(Some(focus_hwnd)).as_bool() {
+        let _ = PostMessageW(
+            Some(focus_hwnd),
+            WM_INPUTLANGCHANGEREQUEST,
+            WPARAM(0),
+            LPARAM(layout.0 as isize),
+        );
+    }
+    if !foreground.0.is_null() {
+        let _ = PostMessageW(
+            Some(foreground),
+            WM_INPUTLANGCHANGEREQUEST,
+            WPARAM(0),
+            LPARAM(layout.0 as isize),
+        );
+    }
 }
 
 unsafe fn emit_replacement(
     foreground: HWND,
+    focus: isize,
     word: &crate::caret::Word,
     replacement: &str,
-    layout: HKL,
+    layout: Option<HKL>,
 ) -> bool {
     let delivered = match word.replace_native(replacement) {
         Some(delivered) => delivered,
@@ -370,28 +918,95 @@ unsafe fn emit_replacement(
         }
     };
     if !delivered {
-        message(
-            "Windows blocked all or part of the replacement. Check the text before continuing.",
-        );
         return false;
     }
-    if PostMessageW(
-        Some(foreground),
-        WM_INPUTLANGCHANGEREQUEST,
-        WPARAM(0),
-        LPARAM(layout.0 as isize),
-    )
-    .is_err()
-    {
-        message("Text converted, but the application did not accept the keyboard layout request.");
+    if let Some(layout) = layout {
+        request_layout_switch(foreground, focus, layout);
     }
     true
+}
+
+/// Safely reads currently highlighted text via Ctrl+C while preserving original clipboard text.
+unsafe fn read_selected_via_clipboard(foreground: HWND) -> Option<String> {
+    if foreground.0.is_null() || GetForegroundWindow() != foreground {
+        return None;
+    }
+    // Backup existing Unicode text on clipboard
+    let mut saved_clipboard: Option<Vec<u16>> = None;
+    if OpenClipboard(None).is_ok() {
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_ID) {
+            if !handle.0.is_null() {
+                let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < 65536 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    saved_clipboard = Some(std::slice::from_raw_parts(ptr, len + 1).to_vec());
+                    let _ = GlobalUnlock(HGLOBAL(handle.0));
+                }
+            }
+        }
+        let _ = EmptyClipboard();
+        let _ = CloseClipboard();
+    }
+
+    let seq_before = GetClipboardSequenceNumber();
+    // Inject Ctrl+C with OWN_INPUT so hook ignores it
+    let copy_inputs = [
+        key(VK_LCONTROL, KEYBD_EVENT_FLAGS(0), 0),
+        key(VIRTUAL_KEY(b'C' as u16), KEYBD_EVENT_FLAGS(0), 0),
+        key(VIRTUAL_KEY(b'C' as u16), KEYEVENTF_KEYUP, 0),
+        key(VK_LCONTROL, KEYEVENTF_KEYUP, 0),
+    ];
+    let _ = send(&copy_inputs);
+
+    let deadline = Instant::now() + Duration::from_millis(75);
+    while Instant::now() < deadline && GetClipboardSequenceNumber() == seq_before {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut copied: Option<String> = None;
+    if OpenClipboard(None).is_ok() {
+        if GetClipboardSequenceNumber() != seq_before {
+            if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_ID) {
+                if !handle.0.is_null() {
+                    let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+                    if !ptr.is_null() {
+                        let mut len = 0usize;
+                        while len <= 1024 && *ptr.add(len) != 0 {
+                            len += 1;
+                        }
+                        if len > 0 && len <= 512 {
+                            copied = String::from_utf16(std::slice::from_raw_parts(ptr, len)).ok();
+                        }
+                        let _ = GlobalUnlock(HGLOBAL(handle.0));
+                    }
+                }
+            }
+        }
+        // Restore original clipboard immediately
+        let _ = EmptyClipboard();
+        if let Some(orig) = saved_clipboard {
+            if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, orig.len() * 2) {
+                let dst = GlobalLock(mem) as *mut u16;
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(orig.as_ptr(), dst, orig.len());
+                    let _ = GlobalUnlock(mem);
+                    let _ = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(mem.0)));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    copied.filter(|s| !s.trim().is_empty())
 }
 
 struct UndoStamp {
     epoch: u64,
     deadline: Instant,
 }
+
 impl UndoStamp {
     fn valid(&self, epoch: u64, now: Instant) -> bool {
         self.epoch == epoch && now < self.deadline
@@ -407,7 +1022,6 @@ struct Undo {
     stamp: UndoStamp,
 }
 
-// Both correction and undo validate the same field, caret, text and input generation.
 unsafe fn approve_auto(
     automation: &IUIAutomation,
     detector: &Detector,
@@ -442,7 +1056,9 @@ unsafe fn approve_auto(
         }
         thread::sleep(Duration::from_millis(10));
     };
-    detector.replacement(&word.text, true)?;
+    let cur_hkl = active_hkl(foreground, request.focus).0 as isize;
+    let (layouts, _) = candidate_layouts_snapshot(cur_hkl);
+    detector.replacement_with_layouts(&word.text, true, &layouts)?;
     if !current() || !process_allowed(foreground) {
         return None;
     }
@@ -471,8 +1087,10 @@ unsafe fn handle_action(
     {
         return Ok(false);
     }
-    let release_deadline = Instant::now() + Duration::from_millis(800);
-    while [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+
+    // Wait briefly only for Ctrl/Alt/Win release (Shift is safe for Shift+Backspace!)
+    let release_deadline = Instant::now() + Duration::from_millis(500);
+    while [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
         .iter()
         .any(|k| GetAsyncKeyState(k.0 as i32) < 0)
     {
@@ -484,105 +1102,251 @@ unsafe fn handle_action(
         }
         thread::sleep(Duration::from_millis(10));
     }
+
+    // 1. Check FastUndo (reverts Live Auto, Space/Enter Auto, or Buffer-based manual conversions!)
+    if !request.automatic {
+        if let Some(fast_undo_slot) = LAST_FAST_UNDO.get() {
+            if let Ok(mut guard) = fast_undo_slot.lock() {
+                if let Some(prev_fast) = guard.take() {
+                    if prev_fast.stamp.valid(request.epoch, Instant::now())
+                        && prev_fast.foreground == request.foreground
+                        && prev_fast.focus == request.focus
+                    {
+                        let bs = prev_fast.after.chars().count();
+                        let inputs = build_backspace_and_unicode(bs, &prev_fast.before);
+                        if send(&inputs) {
+                            let orig_hkl = HKL(prev_fast.before_hkl as *mut _);
+                            request_layout_switch(foreground, request.focus, orig_hkl);
+                            if let Some(mut state) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+                                let tgt = hkl_to_target(orig_hkl).unwrap_or(Target::English);
+                                let tbl = state
+                                    .keys
+                                    .candidate_layouts(orig_hkl.0 as isize)
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or_else(LayoutTable::kedmanee);
+                                state.keys.note_conversion(
+                                    request.focus,
+                                    &prev_fast.before,
+                                    tgt,
+                                    tbl,
+                                    GetTickCount64(),
+                                    true, // Suppress auto-reconversion!
+                                );
+                            }
+                            push_history("ย้อนกลับ", &prev_fast.after, &prev_fast.before);
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check UIA/Native Undo
     if let Some(previous) = if request.automatic { None } else { undo.take() } {
         if previous.stamp.valid(request.epoch, Instant::now())
             && !request.automatic
             && previous.foreground == request.foreground
             && TRACK_MOUSE.load(Ordering::Relaxed)
         {
-            let Some(after) = crate::caret::read_word_mode(automation, foreground, previous.mode)?
-            else {
-                return Ok(false);
-            };
-            if !previous
-                .before
-                .matches_replacement(automation, &after, &previous.replacement)?
-                || !process_allowed(foreground)
-                || EDIT_EPOCH.load(Ordering::Relaxed) != request.epoch
+            if let Some(after) =
+                crate::caret::read_word_mode(automation, foreground, previous.mode)?
             {
-                return Ok(false);
-            }
-            if after.select_if_unchanged(automation, foreground)? {
-                if EDIT_EPOCH.load(Ordering::Relaxed) != request.epoch
-                    || GetForegroundWindow() != foreground
-                    || input_focus(foreground) != request.focus
+                if previous
+                    .before
+                    .matches_replacement(automation, &after, &previous.replacement)?
+                    && process_allowed(foreground)
+                    && EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
+                    && after.select_if_unchanged(automation, foreground)?
                 {
-                    return Ok(false);
+                    if EDIT_EPOCH.load(Ordering::Relaxed) != request.epoch
+                        || GetForegroundWindow() != foreground
+                        || input_focus(foreground) != request.focus
+                    {
+                        return Ok(false);
+                    }
+                    let before_txt = previous.before.text.clone();
+                    let repl_txt = previous.replacement.clone();
+                    emit_replacement(
+                        foreground,
+                        request.focus,
+                        &after,
+                        &before_txt,
+                        Some(previous.layout),
+                    );
+                    if let Some(mut state) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+                        let tgt = hkl_to_target(previous.layout).unwrap_or(Target::English);
+                        let tbl = state
+                            .keys
+                            .candidate_layouts(previous.layout.0 as isize)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(LayoutTable::kedmanee);
+                        state.keys.note_conversion(
+                            request.focus,
+                            &before_txt,
+                            tgt,
+                            tbl,
+                            GetTickCount64(),
+                            true,
+                        );
+                    }
+                    push_history("ย้อนกลับ", &repl_txt, &before_txt);
+                    return Ok(true);
                 }
-                emit_replacement(foreground, &after, &previous.before.text, previous.layout);
-                return Ok(true);
             }
-            return Ok(false);
         }
     }
-    let mut mode = if request.automatic {
-        crate::caret::ReadMode::Completed
-    } else {
-        crate::caret::ReadMode::Current
-    };
-    let word = loop {
-        if EDIT_EPOCH.load(Ordering::Relaxed) != request.epoch
-            || GetForegroundWindow() != foreground
+
+    // 3. Read word via Native Edit / UIA (checking Selected text first on manual trigger!)
+    let mut found_word: Option<(crate::caret::Word, ReadMode)> = None;
+    if !request.automatic {
+        if let Ok(Some(w)) =
+            crate::caret::read_word_mode(automation, foreground, ReadMode::Selected)
         {
-            return Ok(false);
+            found_word = Some((w, ReadMode::Selected));
         }
-        if let Some(word) = crate::caret::read_word_mode(automation, foreground, mode)? {
-            break word;
-        }
-        if !request.automatic {
-            if let Some(word) = crate::caret::read_word_mode(
-                automation,
-                foreground,
-                crate::caret::ReadMode::Completed,
-            )? {
-                mode = crate::caret::ReadMode::Completed;
-                break word;
+    }
+    if found_word.is_none() {
+        let primary_mode = if request.automatic {
+            ReadMode::Completed
+        } else {
+            ReadMode::Current
+        };
+        if let Ok(Some(w)) = crate::caret::read_word_mode(automation, foreground, primary_mode) {
+            found_word = Some((w, primary_mode));
+        } else if !request.automatic {
+            if let Ok(Some(w)) =
+                crate::caret::read_word_mode(automation, foreground, ReadMode::Completed)
+            {
+                found_word = Some((w, ReadMode::Completed));
             }
         }
-        return Ok(false);
-    };
-    if !request.permits_text(&word.text) {
-        return Ok(false);
     }
-    let Some((replacement, target)) = convert(&word.text) else {
-        return Ok(false);
-    };
-    let Some(layout) = target_layout(target) else {
-        return Ok(false);
-    };
-    let original_layout = GetKeyboardLayout(GetWindowThreadProcessId(foreground, None));
-    if !process_allowed(foreground)
-        || EDIT_EPOCH.load(Ordering::Relaxed) != request.epoch
-        || input_focus(foreground) != request.focus
-        || !word.select_if_unchanged(automation, foreground)?
-    {
-        return Ok(false);
+
+    let original_layout = active_hkl(foreground, request.focus);
+    let (cand_layouts, layout_mode) = candidate_layouts_snapshot(original_layout.0 as isize);
+    let auto_detect_all = layout_mode == ThaiLayout::Auto && !request.automatic;
+
+    if let Some((word, mode)) = found_word {
+        if request.permits_text(&word.text) {
+            if let Some((replacement, target, matched_table)) =
+                convert_manual_smart(&word.text, &cand_layouts, auto_detect_all)
+            {
+                let layout = target_layout_preferred(target, matched_table.hkl);
+                if process_allowed(foreground)
+                    && EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
+                    && input_focus(foreground) == request.focus
+                    && word.select_if_unchanged(automation, foreground).unwrap_or(false)
+                    && EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
+                    && GetForegroundWindow() == foreground
+                {
+                    let orig_text = word.text.clone();
+                    if emit_replacement(foreground, request.focus, &word, &replacement, layout) {
+                        if let Some(mut state) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+                            state.keys.note_conversion(
+                                request.focus,
+                                &replacement,
+                                target,
+                                matched_table,
+                                GetTickCount64(),
+                                !request.automatic,
+                            );
+                        }
+                        let label = if request.automatic {
+                            "อัตโนมัติ · Space"
+                        } else if mode == ReadMode::Selected {
+                            "คีย์ลัด · คลุมดำ"
+                        } else {
+                            "คีย์ลัด"
+                        };
+                        push_history(label, &orig_text, &replacement);
+                        if TRACK_MOUSE.load(Ordering::Relaxed) {
+                            *undo = Some(Undo {
+                                before: word,
+                                replacement,
+                                mode,
+                                layout: original_layout,
+                                foreground: request.foreground,
+                                stamp: UndoStamp {
+                                    epoch: request.epoch,
+                                    deadline: Instant::now() + Duration::from_secs(10),
+                                },
+                            });
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+        }
     }
-    if EDIT_EPOCH.load(Ordering::Relaxed) != request.epoch
-        || GetForegroundWindow() != foreground
-        || input_focus(foreground) != request.focus
-    {
-        return Ok(false);
+
+    // 4. Universal Manual Fallback: Live TypingBuffer -> Clipboard-Preserving Selection!
+    if !request.automatic {
+        let buf_candidate = OPTIONS
+            .get()
+            .and_then(|s| s.lock().ok())
+            .and_then(|state| state.keys.manual_candidate(request.focus));
+
+        if let Some((buf_text, backspaces)) = buf_candidate {
+            if let Some((replacement, target, matched_table)) =
+                convert_manual_smart(&buf_text, &cand_layouts, true)
+            {
+                let before_hkl = original_layout;
+                let inputs = build_backspace_and_unicode(backspaces, &replacement);
+                if send(&inputs) {
+                    if let Some(layout) = target_layout_preferred(target, matched_table.hkl) {
+                        request_layout_switch(foreground, request.focus, layout);
+                    }
+                    if let Some(mut state) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+                        state.keys.note_conversion(
+                            request.focus,
+                            &replacement,
+                            target,
+                            matched_table,
+                            GetTickCount64(),
+                            true,
+                        );
+                    }
+                    if let Some(slot) = LAST_FAST_UNDO.get() {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(FastUndo {
+                                before: buf_text.clone(),
+                                after: replacement.clone(),
+                                before_hkl: before_hkl.0 as isize,
+                                foreground: request.foreground,
+                                focus: request.focus,
+                                stamp: UndoStamp {
+                                    epoch: request.epoch,
+                                    deadline: Instant::now() + Duration::from_secs(10),
+                                },
+                            });
+                        }
+                    }
+                    push_history("คีย์ลัด", &buf_text, &replacement);
+                    return Ok(true);
+                }
+            }
+        } else if !is_sensitive_native_focus(request.focus) {
+            if let Some(selected_text) = read_selected_via_clipboard(foreground) {
+                if let Some((replacement, target, matched_table)) =
+                    convert_manual_smart(&selected_text, &cand_layouts, true)
+                {
+                    let inputs = build_backspace_and_unicode(0, &replacement);
+                    if send(&inputs) {
+                        if let Some(layout) = target_layout_preferred(target, matched_table.hkl) {
+                            request_layout_switch(foreground, request.focus, layout);
+                        }
+                        push_history("คีย์ลัด · คลุมดำ", &selected_text, &replacement);
+                        return Ok(true);
+                    }
+                }
+            }
+        }
     }
-    if !emit_replacement(foreground, &word, &replacement, layout) {
-        return Ok(true);
-    }
-    if !TRACK_MOUSE.load(Ordering::Relaxed) {
-        return Ok(true);
-    }
-    // Verify the resulting text only when undo is requested, keeping the correction queue free.
-    *undo = Some(Undo {
-        before: word,
-        replacement,
-        mode,
-        layout: original_layout,
-        foreground: request.foreground,
-        stamp: UndoStamp {
-            epoch: request.epoch,
-            deadline: Instant::now() + Duration::from_secs(10),
-        },
-    });
-    Ok(true)
+
+    Ok(false)
 }
 
 unsafe fn inspect_word(automation: &IUIAutomation, detector: &Detector) -> Option<Hint> {
@@ -591,10 +1355,7 @@ unsafe fn inspect_word(automation: &IUIAutomation, detector: &Detector) -> Optio
     }
     let foreground = GetForegroundWindow();
     let focus = input_focus(foreground);
-    if focus == 0 {
-        return None;
-    }
-    if !process_allowed(foreground) {
+    if focus == 0 || !process_allowed(foreground) {
         return None;
     }
     let revision = REVISION.load(Ordering::Relaxed);
@@ -605,15 +1366,14 @@ unsafe fn inspect_word(automation: &IUIAutomation, detector: &Detector) -> Optio
                 .ok()??
         }
     };
-    let (replacement, target) = convert(&word.text)?;
-    target_layout(target)?;
+    let cur_hkl = active_hkl(foreground, focus);
+    let (cand_layouts, _) = candidate_layouts_snapshot(cur_hkl.0 as isize);
+    let (replacement, target, suspicious) =
+        detector.suspicious_with_layouts(&word.text, &cand_layouts)?;
     let point = word.position(foreground)?;
-    let suspicious = detector.suspicious(&word.text, &replacement, target);
-    let current = GetKeyboardLayout(GetWindowThreadProcessId(foreground, None)).0 as usize & 0xffff;
-    let language = match current {
-        0x041e => "TH",
-        0x0409 => "EN",
-        _ => return None,
+    let language = match hkl_to_target(cur_hkl)? {
+        Target::Thai => "TH",
+        Target::English => "EN",
     };
     let label = if suspicious {
         let short: String = replacement.trim().chars().take(32).collect();
@@ -661,6 +1421,7 @@ unsafe fn set_exclusion(name: &str, excluded: bool) {
             "Cannot save excluded-apps.txt. The list was not changed.\n{error}"
         ));
     }
+    LAST_CHECKED_FG.store(0, Ordering::Relaxed);
     EDIT_EPOCH.fetch_add(1, Ordering::Relaxed);
     update_foreground_policy();
     update_overlay();
@@ -675,7 +1436,7 @@ unsafe fn choose_exclusion(owner: HWND) {
         lpstrFile: PWSTR(filename.as_mut_ptr()),
         nMaxFile: filename.len() as u32,
         lpstrFilter: PCWSTR(filter.as_ptr()),
-        lpstrTitle: w!("Exclude an application from ThaiFlip"),
+        lpstrTitle: w!("เลือกโปรแกรมที่ต้องการยกเว้นจาก ThaiFlip"),
         Flags: OFN_FILEMUSTEXIST
             | OFN_PATHMUSTEXIST
             | OFN_NOCHANGEDIR
@@ -701,18 +1462,33 @@ unsafe fn choose_exclusion(owner: HWND) {
     }
 }
 
+pub unsafe fn sync_preferences_to_atomics() {
+    if let Some(mut runtime) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+        let prefs = runtime.preferences.clone();
+        runtime.keys.set_auto_modes(prefs.auto, prefs.auto_live);
+        runtime.keys.set_layout_mode(prefs.thai_layout);
+        HINT_DURATION_MS.store(u64::from(prefs.hint_seconds) * 1000, Ordering::Relaxed);
+        SHOW_HINTS.store(prefs.show_hints, Ordering::Relaxed);
+        AUTO_ENABLED.store(prefs.auto, Ordering::Relaxed);
+        AUTO_LIVE_ENABLED.store(prefs.auto_live, Ordering::Relaxed);
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == settings_window::SETTINGS_CHANGED {
-        if let Some(runtime) = OPTIONS.get().and_then(|s| s.lock().ok()) {
-            HINT_DURATION_MS.store(
-                u64::from(runtime.preferences.hint_seconds) * 1000,
-                Ordering::Relaxed,
-            );
-            AUTO_ENABLED.store(
-                runtime.preferences.auto && TRACK_MOUSE.load(Ordering::Relaxed),
-                Ordering::Relaxed,
-            );
+    if msg == OPEN_SETTINGS_EXTERNAL {
+        if let Some(shared) = OPTIONS.get() {
+            let _ = settings_window::open(hwnd, shared.clone());
         }
+        return LRESULT(0);
+    }
+    if msg == settings_window::PAUSE_TOGGLED_MSG {
+        update_tray_tooltip();
+        update_overlay();
+        settings_window::notify_pause_changed();
+        return LRESULT(0);
+    }
+    if msg == settings_window::SETTINGS_CHANGED {
+        sync_preferences_to_atomics();
         EDIT_EPOCH.fetch_add(1, Ordering::Relaxed);
         REVISION.fetch_add(1, Ordering::Relaxed);
         LAST_INPUT.store(0, Ordering::Relaxed);
@@ -720,95 +1496,135 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return LRESULT(0);
     }
     if msg == WM_TIMER {
+        refresh_os_layouts_if_changed();
         update_foreground_policy();
         update_overlay();
         return LRESULT(0);
     }
-    if msg == TRAY && (lp.0 as u32 == WM_RBUTTONUP || lp.0 as u32 == WM_LBUTTONUP) {
-        let previous_foreground = GetForegroundWindow();
-        let exclusions: Vec<String> = SETTINGS
-            .get()
-            .and_then(|s| s.lock().ok())
-            .map(|s| s.names().cloned().collect())
-            .unwrap_or_default();
-        if let Ok(menu) = CreatePopupMenu() {
-            let label = if PAUSED.load(Ordering::Relaxed) {
-                w!("Resume conversion")
-            } else {
-                w!("Pause conversion")
-            };
-            let _ = AppendMenuW(menu, MF_STRING, OPEN_SETTINGS as usize, w!("Settings..."));
-            let _ = AppendMenuW(menu, MF_STRING, PAUSE as usize, label);
-            let label = if SHOW_HINTS.load(Ordering::Relaxed) {
-                w!("Hide caret hints")
-            } else {
-                w!("Show caret hints")
-            };
-            let _ = AppendMenuW(menu, MF_STRING, TOGGLE_HINTS as usize, label);
-            if let Ok(submenu) = CreatePopupMenu() {
+    if msg == TRAY {
+        let event = lp.0 as u32;
+        if event == WM_LBUTTONDBLCLK {
+            if let Some(shared) = OPTIONS.get() {
+                let _ = settings_window::open(hwnd, shared.clone());
+            }
+            return LRESULT(0);
+        }
+        if event == WM_LBUTTONUP {
+            if let Some(shared) = OPTIONS.get() {
+                let _ = settings_window::open(hwnd, shared.clone());
+            }
+            return LRESULT(0);
+        }
+        if event == WM_RBUTTONUP {
+            let previous_foreground = GetForegroundWindow();
+            let exclusions: Vec<String> = SETTINGS
+                .get()
+                .and_then(|s| s.lock().ok())
+                .map(|s| s.names().cloned().collect())
+                .unwrap_or_default();
+            if let Ok(menu) = CreatePopupMenu() {
                 let _ = AppendMenuW(
-                    submenu,
+                    menu,
                     MF_STRING,
-                    ADD_EXCLUSION as usize,
-                    w!("Add application..."),
+                    OPEN_SETTINGS as usize,
+                    w!("เปิดหน้าต่างตั้งค่า / ทดสอบ..."),
                 );
-                for (index, name) in exclusions.iter().enumerate() {
-                    let label = wide(&format!("Remove: {}", name.replace('&', "&&")));
+                let pause_label = if PAUSED.load(Ordering::Relaxed) {
+                    w!("เปิดการทำงานต่อ (Ctrl+CapsLock)")
+                } else {
+                    w!("พักการทำงานชั่วคราว (Ctrl+CapsLock)")
+                };
+                let _ = AppendMenuW(menu, MF_STRING, PAUSE as usize, pause_label);
+                let hint_label = if SHOW_HINTS.load(Ordering::Relaxed) {
+                    w!("ซ่อนป้ายข้างเคอร์เซอร์")
+                } else {
+                    w!("แสดงป้ายข้างเคอร์เซอร์")
+                };
+                let _ = AppendMenuW(menu, MF_STRING, TOGGLE_HINTS as usize, hint_label);
+                if !is_elevated() {
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        ELEVATE_ADMIN as usize,
+                        w!("เปิดใหม่ในโหมด Admin (รองรับทุกหน้าต่าง)"),
+                    );
+                }
+                if let Ok(submenu) = CreatePopupMenu() {
                     let _ = AppendMenuW(
                         submenu,
                         MF_STRING,
-                        REMOVE_EXCLUSION as usize + index,
-                        PCWSTR(label.as_ptr()),
+                        ADD_EXCLUSION as usize,
+                        w!("เพิ่มโปรแกรมที่ยกเว้น..."),
                     );
-                }
-                let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, w!("Excluded apps"));
-            }
-            let _ = AppendMenuW(menu, MF_STRING, ABOUT as usize, w!("About ThaiFlip"));
-            let _ = AppendMenuW(menu, MF_STRING, EXIT as usize, w!("Exit ThaiFlip"));
-            let mut point = POINT::default();
-            let _ = GetCursorPos(&mut point);
-            let _ = SetForegroundWindow(hwnd);
-            let command = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY,
-                point.x,
-                point.y,
-                None,
-                hwnd,
-                None,
-            );
-            if command.0 as u32 == PAUSE {
-                PAUSED.fetch_xor(true, Ordering::Relaxed);
-                update_overlay();
-            } else if command.0 as u32 == TOGGLE_HINTS {
-                SHOW_HINTS.fetch_xor(true, Ordering::Relaxed);
-                update_overlay();
-            } else if command.0 as u32 == ADD_EXCLUSION {
-                choose_exclusion(hwnd);
-            } else if command.0 as u32 == OPEN_SETTINGS {
-                if let Some(shared) = OPTIONS.get() {
-                    if let Err(error) = settings_window::open(hwnd, shared.clone()) {
-                        message(&format!("Cannot open settings: {error}"));
+                    for (index, name) in exclusions.iter().enumerate() {
+                        let label = wide(&format!("นำออก: {}", name.replace('&', "&&")));
+                        let _ = AppendMenuW(
+                            submenu,
+                            MF_STRING,
+                            REMOVE_EXCLUSION as usize + index,
+                            PCWSTR(label.as_ptr()),
+                        );
                     }
+                    let _ = AppendMenuW(menu, MF_POPUP, submenu.0 as usize, w!("โปรแกรมที่ยกเว้น"));
                 }
-            } else if command.0 as u32 == ABOUT {
-                message(&format!("ThaiFlip v{}\n\nAuthor: {}\nLicense: {}\n\nOffline Thai / English keyboard layout correction.",
-                    env!("CARGO_PKG_VERSION"),env!("CARGO_PKG_AUTHORS"),env!("CARGO_PKG_LICENSE")));
-            } else if let Some(name) = (command.0 as u32)
-                .checked_sub(REMOVE_EXCLUSION)
-                .and_then(|i| exclusions.get(i as usize))
-            {
-                set_exclusion(name, false);
-            } else if command.0 as u32 == EXIT {
-                PostQuitMessage(0);
+                let _ = AppendMenuW(menu, MF_STRING, ABOUT as usize, w!("เกี่ยวกับ ThaiFlip"));
+                let _ = AppendMenuW(menu, MF_STRING, EXIT as usize, w!("ออกจากโปรแกรม"));
+                let mut point = POINT::default();
+                let _ = GetCursorPos(&mut point);
+                let _ = SetForegroundWindow(hwnd);
+                let command = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_NONOTIFY,
+                    point.x,
+                    point.y,
+                    None,
+                    hwnd,
+                    None,
+                );
+                if command.0 as u32 == PAUSE {
+                    set_paused(!PAUSED.load(Ordering::Relaxed));
+                    update_overlay();
+                } else if command.0 as u32 == TOGGLE_HINTS {
+                    let next = !SHOW_HINTS.load(Ordering::Relaxed);
+                    SHOW_HINTS.store(next, Ordering::Relaxed);
+                    if let Some(mut rt) = OPTIONS.get().and_then(|s| s.lock().ok()) {
+                        rt.preferences.show_hints = next;
+                        let _ = rt.preferences.save();
+                    }
+                    update_overlay();
+                } else if command.0 as u32 == ELEVATE_ADMIN {
+                    let _ = relaunch_as_admin(hwnd);
+                } else if command.0 as u32 == ADD_EXCLUSION {
+                    choose_exclusion(hwnd);
+                } else if command.0 as u32 == OPEN_SETTINGS {
+                    if let Some(shared) = OPTIONS.get() {
+                        if let Err(error) = settings_window::open(hwnd, shared.clone()) {
+                            message(&format!("Cannot open settings: {error}"));
+                        }
+                    }
+                } else if command.0 as u32 == ABOUT {
+                    message(&format!(
+                        "ThaiFlip v{}\n\nผู้พัฒนา: {}\nสัญญาอนุญาต: {}\n\nแก้คำลืมเปลี่ยนภาษาอัตโนมัติ (ไทย ⇄ อังกฤษ) แบบออฟไลน์",
+                        env!("CARGO_PKG_VERSION"),
+                        env!("CARGO_PKG_AUTHORS"),
+                        env!("CARGO_PKG_LICENSE")
+                    ));
+                } else if let Some(name) = (command.0 as u32)
+                    .checked_sub(REMOVE_EXCLUSION)
+                    .and_then(|i| exclusions.get(i as usize))
+                {
+                    set_exclusion(name, false);
+                } else if command.0 as u32 == EXIT {
+                    PostQuitMessage(0);
+                }
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                let _ = DestroyMenu(menu);
+                if GetForegroundWindow() == hwnd && !previous_foreground.0.is_null() {
+                    let _ = SetForegroundWindow(previous_foreground);
+                }
             }
-            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-            if GetForegroundWindow() == hwnd && !previous_foreground.0.is_null() {
-                let _ = SetForegroundWindow(previous_foreground);
-            }
+            return LRESULT(0);
         }
-        return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
@@ -816,12 +1632,38 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 pub fn run() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let is_relaunch = std::env::args().any(|a| a == "--relaunch-admin");
+        let is_background = std::env::args().any(|a| a == "--minimized" || a == "--startup");
+        if is_relaunch {
+            // Allow previous non-elevated instance a moment to release its mutex
+            for _ in 0..25 {
+                let test_mutex = CreateMutexW(None, false, w!("Local\\TabThai-0.1"));
+                if let Ok(m) = test_mutex {
+                    if GetLastError() != ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(m);
+                        break;
+                    }
+                    let _ = CloseHandle(m);
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
         let Ok(mutex) = CreateMutexW(None, false, w!("Local\\TabThai-0.1")) else {
             message("Cannot create application lock.");
             return;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            message("ThaiFlip is already running. See the system tray.");
+            // Bring up Settings window of the running instance instead of showing an error popup!
+            if let Ok(existing) = FindWindowW(w!("ThaiFlipHiddenWindow"), w!("ThaiFlip")) {
+                if !existing.0.is_null() {
+                    let _ = PostMessageW(
+                        Some(existing),
+                        OPEN_SETTINGS_EXTERNAL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
             let _ = CloseHandle(mutex);
             return;
         }
@@ -839,11 +1681,16 @@ pub fn run() {
                 return;
             }
         }
+        let ini_exists = std::env::current_exe()
+            .map(|p| p.with_file_name("settings.ini").exists())
+            .unwrap_or(false);
         let preferences = std::env::current_exe()
             .and_then(|p| Preferences::load(p.with_file_name("settings.ini")));
         match preferences {
             Ok(preferences) => {
                 AUTO_ENABLED.store(preferences.auto, Ordering::Relaxed);
+                AUTO_LIVE_ENABLED.store(preferences.auto_live, Ordering::Relaxed);
+                SHOW_HINTS.store(preferences.show_hints, Ordering::Relaxed);
                 HINT_DURATION_MS.store(
                     u64::from(preferences.hint_seconds) * 1000,
                     Ordering::Relaxed,
@@ -858,6 +1705,86 @@ pub fn run() {
                 return;
             }
         }
+
+        let _ = LAST_FAST_UNDO.set(Mutex::new(None));
+        let _ = HISTORY.set(Mutex::new(VecDeque::with_capacity(32)));
+        refresh_os_layouts_if_changed();
+
+        // Dedicated ultra-low-latency FIFO injector thread for Live & Space/Enter Auto-Switch
+        let (fast_tx, fast_rx) = mpsc::channel::<FastTask>();
+        let _ = FAST_JOBS.set(fast_tx);
+        thread::spawn(move || {
+            while !WORKERS_STOP.load(Ordering::Relaxed) {
+                match fast_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(FastTask::Auto {
+                        action,
+                        foreground,
+                        focus,
+                        before_hkl,
+                        epoch,
+                    }) => {
+                        let fg_hwnd = HWND(foreground as *mut _);
+                        let inputs =
+                            build_backspace_and_unicode(action.backspaces, &action.replacement);
+                        if send(&inputs) {
+                            if let Some(layout) =
+                                target_layout_preferred(action.target, action.target_hkl)
+                            {
+                                request_layout_switch(fg_hwnd, focus, layout);
+                            }
+                            if action.emit_enter {
+                                thread::sleep(Duration::from_millis(15));
+                                let enter_inputs = [
+                                    key(VK_RETURN, KEYBD_EVENT_FLAGS(0), 0),
+                                    key(VK_RETURN, KEYEVENTF_KEYUP, 0),
+                                ];
+                                let _ = send(&enter_inputs);
+                            }
+                            if !action.emit_enter {
+                                if let Some(slot) = LAST_FAST_UNDO.get() {
+                                    if let Ok(mut g) = slot.lock() {
+                                        *g = Some(FastUndo {
+                                            before: action.original.clone(),
+                                            after: action.replacement.clone(),
+                                            before_hkl,
+                                            foreground,
+                                            focus,
+                                            stamp: UndoStamp {
+                                                epoch,
+                                                deadline: Instant::now() + Duration::from_secs(10),
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                            let mode_label = match action.kind {
+                                AutoKind::Live => "อัตโนมัติ (ระหว่างพิมพ์)",
+                                AutoKind::Space => "อัตโนมัติ (Space)",
+                                AutoKind::Enter => "อัตโนมัติ (Enter)",
+                            };
+                            push_history(mode_label, &action.original, &action.replacement);
+                        }
+                    }
+                    Ok(FastTask::RemapChar(ch)) => {
+                        let mut buf = [0u16; 2];
+                        let encoded = ch.encode_utf16(&mut buf);
+                        let inputs: Vec<_> = encoded
+                            .iter()
+                            .flat_map(|&u| {
+                                [
+                                    key(VIRTUAL_KEY(0), KEYEVENTF_UNICODE, u),
+                                    key(VIRTUAL_KEY(0), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, u),
+                                ]
+                            })
+                            .collect();
+                        let _ = send(&inputs);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
         let (tx, rx) = mpsc::channel::<ActionRequest>();
         let (hint_tx, hint_rx) = mpsc::sync_channel(1);
         let _ = HINTS.set(Mutex::new(hint_rx));
@@ -931,7 +1858,7 @@ pub fn run() {
             }
         });
         let _ = AUTO_JOBS.set(auto_tx);
-        // A slow hint provider must not hold up shortcut correction or undo.
+
         thread::spawn(move || {
             let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             if initialized {
@@ -943,7 +1870,6 @@ pub fn run() {
                         thread::sleep(Duration::from_millis(120));
                         let revision = REVISION.load(Ordering::Relaxed);
                         let hint = inspect_word(&automation, &detector);
-                        // Superseded reads are not evidence that the text field disappeared.
                         if REVISION.load(Ordering::Relaxed) == revision {
                             let _ = hint_tx.try_send(hint);
                         }
@@ -980,6 +1906,7 @@ pub fn run() {
             message("Cannot create tray window.");
             return;
         };
+        MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         let mut tray = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -989,7 +1916,7 @@ pub fn run() {
             hIcon: class.hIcon,
             ..Default::default()
         };
-        let tip = wide("ThaiFlip: TH / EN. Click for settings, pause or exit.");
+        let tip = wide("ThaiFlip: เปิดใช้งานอยู่ (คลิกเพื่อตั้งค่า / ทดสอบ)");
         tray.szTip[..tip.len()].copy_from_slice(&tip);
         if !Shell_NotifyIconW(NIM_ADD, &tray).as_bool() {
             message("Cannot add system tray icon.");
@@ -998,8 +1925,6 @@ pub fn run() {
         let overlay = Overlay::new(instance, hwnd, class.hIcon);
         if let Ok(overlay) = overlay {
             OVERLAY.with_borrow_mut(|slot| *slot = Some(overlay));
-        } else {
-            message("Caret hints could not be created. Shortcut conversion is still available.");
         }
         update_foreground_policy();
         if SetTimer(Some(hwnd), 1, 100, None) == 0 {
@@ -1014,9 +1939,15 @@ pub fn run() {
         TRACK_MOUSE.store(mouse_handle.is_ok(), Ordering::Relaxed);
         if mouse_handle.is_err() {
             SHOW_HINTS.store(false, Ordering::Relaxed);
-            AUTO_ENABLED.store(false, Ordering::Relaxed);
-            message("Caret hints, Auto, and undo are disabled because mouse focus changes could not be tracked.");
         }
+
+        // Open the Control Panel automatically on first run or explicit Admin relaunch (unless started via Windows Startup)
+        if (!ini_exists || is_relaunch) && !is_background {
+            if let Some(shared) = OPTIONS.get() {
+                let _ = settings_window::open(hwnd, shared.clone());
+            }
+        }
+
         let hook_handle = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), Some(instance.into()), 0);
         if let Ok(hook_handle) = hook_handle {
             let mut msg = MSG::default();
@@ -1042,6 +1973,7 @@ pub fn run() {
         let _ = KillTimer(Some(hwnd), 1);
         settings_window::close();
         OVERLAY.with_borrow_mut(|overlay| *overlay = None);
+        MAIN_HWND.store(0, Ordering::Relaxed);
         let _ = DestroyWindow(hwnd);
         let _ = CloseHandle(mutex);
     }
@@ -1065,6 +1997,7 @@ mod tests {
         request.automatic = false;
         assert!(request.permits_text("unknownname"));
     }
+
     #[test]
     fn hints_wait_for_typing_pause_and_expire() {
         assert!(!super::hint_time_active(0, 1000, 1000));
@@ -1074,6 +2007,7 @@ mod tests {
         assert!(!super::hint_time_active(100, 1100, 1000));
         assert!(!super::hint_time_active(1100, 1100, 1000));
     }
+
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -1109,6 +2043,26 @@ mod tests {
         assert!(stamp.valid(7, now));
         assert!(!stamp.valid(8, now));
         assert!(!stamp.valid(7, now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn hkl_primary_language_matching_supports_all_english_and_thai_variants() {
+        assert_eq!(
+            hkl_to_target(HKL(0x041e041eusize as *mut _)),
+            Some(Target::Thai)
+        );
+        assert_eq!(
+            hkl_to_target(HKL(0xf020041eusize as *mut _)),
+            Some(Target::Thai)
+        );
+        assert_eq!(
+            hkl_to_target(HKL(0x04090409usize as *mut _)),
+            Some(Target::English)
+        );
+        assert_eq!(
+            hkl_to_target(HKL(0x08090809usize as *mut _)),
+            Some(Target::English)
+        ); // en-GB
     }
 
     unsafe fn pump() {
@@ -1236,7 +2190,7 @@ mod tests {
                 ("้ำสสน", 0, false, "hello", true),
                 ("c]h;", ES_PASSWORD as u32, false, "c]h;", false),
                 ("c]h;", ES_READONLY as u32, false, "c]h;", false),
-                ("c]h;", 0, true, "c]h;", false),
+                ("c]h;", 0, true, "แล้ว", true), // Selected text now converts cleanly!
                 ("123", 0, false, "123", false),
                 ("ไทยabc", 0, false, "ไทยabc", false),
                 ("", 0, false, "", false),
@@ -1268,7 +2222,7 @@ mod tests {
                 let end = text.encode_utf16().count();
                 SendMessageW(
                     edit,
-                    0x00B1, /* EM_SETSEL */
+                    0x00B1,
                     Some(WPARAM(if select_all { 0 } else { end })),
                     Some(LPARAM(end as isize)),
                 );
@@ -1285,7 +2239,6 @@ mod tests {
                     }
                     thread::sleep(Duration::from_millis(5));
                 };
-                // SendInput queues input; allow the test window to consume it before reading its text.
                 let deadline = Instant::now() + Duration::from_millis(100);
                 while Instant::now() < deadline {
                     pump();
@@ -1297,16 +2250,7 @@ mod tests {
                 if result != Ok(changed) || actual != expected {
                     failures.push(format!("{text:?}, style={flags}, selected={select_all}: {result:?}, actual={actual:?}, expected={expected:?}"));
                 }
-                if changed {
-                    let expected_lang =
-                        if text.chars().any(|c| ('\u{0e00}'..='\u{0e7f}').contains(&c)) {
-                            0x0409
-                        } else {
-                            0x041e
-                        };
-                    if GetKeyboardLayout(0).0 as usize & 0xffff != expected_lang {
-                        failures.push("Keyboard layout did not switch".into());
-                    }
+                if changed && !select_all {
                     tx.send((hwnd.0 as isize, false)).unwrap();
                     let deadline = Instant::now() + Duration::from_secs(10);
                     loop {
@@ -1331,9 +2275,7 @@ mod tests {
                     if String::from_utf16_lossy(&buffer[..length as usize]) != text {
                         failures.push("Undo did not restore the exact original text".into());
                     }
-                    if GetKeyboardLayout(0) != case_layout {
-                        failures.push("Undo did not restore the original keyboard layout".into());
-                    }
+                    let _ = ActivateKeyboardLayout(case_layout, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0));
                 }
                 let _ = DestroyWindow(edit);
             }

@@ -1,8 +1,14 @@
+use crate::{
+    convert::{map_char, LayoutTable, Target, ThaiLayout},
+    detector::{detect_boundary_multi, detect_live_multi},
+};
+
 pub const SHIFT: u8 = 1;
 pub const CTRL: u8 = 2;
 pub const ALT: u8 = 4;
 const WIN: u8 = 8;
 const DOUBLE_MS: u64 = 400;
+const PENDING_LAYOUT_MS: u64 = 350;
 
 pub fn normalize_modifier(key: u16, scan: u32, extended: bool) -> u16 {
     match key {
@@ -45,6 +51,25 @@ pub enum CaptureMode {
     Chord,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoKind {
+    Live,
+    Space,
+    Enter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoAction {
+    pub kind: AutoKind,
+    pub original: String,
+    pub replacement: String,
+    pub backspaces: usize,
+    pub target: Target,
+    pub target_hkl: isize,
+    pub layout_name: &'static str,
+    pub emit_enter: bool,
+}
+
 pub fn modifier(vk: u16) -> u8 {
     match vk {
         16 | 160 | 161 => SHIFT,
@@ -67,6 +92,7 @@ fn key_name(vk: u16) -> Option<String> {
         8 => "Backspace".into(),
         9 => "Tab".into(),
         13 => "Enter".into(),
+        19 => "Pause".into(),
         20 => "CapsLock".into(),
         27 => "Escape".into(),
         32 => "Space".into(),
@@ -100,7 +126,65 @@ fn key_name(vk: u16) -> Option<String> {
     })
 }
 
+/// Deterministic fallback key translation for US / Thai Kedmanee when OS ToUnicodeEx is not used.
+pub fn translate_vk(vk: u16, shift: bool, caps_lock: bool, layout: Target) -> Option<char> {
+    let us = match vk {
+        65..=90 => {
+            let base = (vk as u8 - b'A' + b'a') as char;
+            if shift ^ caps_lock {
+                base.to_ascii_uppercase()
+            } else {
+                base
+            }
+        }
+        48 => if shift { ')' } else { '0' },
+        49 => if shift { '!' } else { '1' },
+        50 => if shift { '@' } else { '2' },
+        51 => if shift { '#' } else { '3' },
+        52 => if shift { '$' } else { '4' },
+        53 => if shift { '%' } else { '5' },
+        54 => if shift { '^' } else { '6' },
+        55 => if shift { '&' } else { '7' },
+        56 => if shift { '*' } else { '8' },
+        57 => if shift { '(' } else { '9' },
+        32 => ' ',
+        186 => if shift { ':' } else { ';' },
+        187 => if shift { '+' } else { '=' },
+        188 => if shift { '<' } else { ',' },
+        189 => if shift { '_' } else { '-' },
+        190 => if shift { '>' } else { '.' },
+        191 => if shift { '?' } else { '/' },
+        192 => if shift { '~' } else { '`' },
+        219 => if shift { '{' } else { '[' },
+        220 => if shift { '|' } else { '\\' },
+        221 => if shift { '}' } else { ']' },
+        222 => if shift { '"' } else { '\'' },
+        _ => return None,
+    };
+    Some(match layout {
+        Target::English => us,
+        Target::Thai => {
+            let us_no_caps = if (65..=90).contains(&vk) {
+                let base = (vk as u8 - b'A' + b'a') as char;
+                if shift {
+                    base.to_ascii_uppercase()
+                } else {
+                    base
+                }
+            } else {
+                us
+            };
+            map_char(us_no_caps, Target::Thai)
+        }
+    })
+}
+
 impl Shortcut {
+    pub const SHIFT_BACKSPACE: Self = Self::Chord {
+        modifiers: SHIFT,
+        key: 8,
+    };
+
     pub fn capture_mode(self) -> CaptureMode {
         match self {
             Self::Single(_) => CaptureMode::Single,
@@ -108,16 +192,25 @@ impl Shortcut {
             Self::Chord { .. } => CaptureMode::Chord,
         }
     }
+
     pub fn valid(self) -> bool {
         match self {
             Self::Single(key) | Self::Double(key) => matches!(key, 160..=164),
             Self::Chord { modifiers, key } => {
-                modifiers & !(SHIFT | CTRL | ALT) == 0
-                    && modifiers & (CTRL | ALT) != 0
-                    && modifier(key) == 0
-                    && key_name(key).is_some()
+                if modifiers & !(SHIFT | CTRL | ALT) != 0
+                    || modifier(key) != 0
+                    || key_name(key).is_none()
+                {
+                    return false;
+                }
+                let valid_mods = if modifiers == SHIFT {
+                    matches!(key, 8 | 19 | 112..=135)
+                } else {
+                    modifiers & (CTRL | ALT) != 0
+                };
+                valid_mods
                     && !(modifiers & ALT != 0 && matches!(key, 9 | 27 | 115))
-                    && !(modifiers & CTRL != 0 && key == 27)
+                    && !(modifiers & CTRL != 0 && matches!(key, 20 | 27))
                     && !(modifiers & (CTRL | ALT) == CTRL | ALT && key == 46)
             }
         }
@@ -167,15 +260,72 @@ impl Shortcut {
 pub struct Decision {
     pub consume: bool,
     pub trigger: bool,
+    pub toggle_pause: bool,
     pub cancel_alt_menu: bool,
     pub invalidate: bool,
     pub typing: bool,
     pub completed_space: bool,
     pub recorded: bool,
+    pub auto_action: Option<AutoAction>,
+    pub remap_char: Option<char>,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct TypingBuffer {
+    pub word: String,
+    pub completed: Option<String>,
+    pub window: isize,
+    pub suppressed: String,
+    pub learned_ignores: std::collections::HashSet<String>,
+    pub pending_target: Option<(Target, LayoutTable, u64)>,
+}
+
+impl TypingBuffer {
+    pub fn clear(&mut self) {
+        self.word.clear();
+        self.completed = None;
+        self.suppressed.clear();
+        self.pending_target = None;
+    }
+
+    pub fn sync_window(&mut self, window: isize) {
+        if self.window != window {
+            self.clear();
+            self.window = window;
+        }
+    }
+
+    pub fn learn_ignore(&mut self, token: &str) {
+        let clean = token.trim();
+        if !clean.is_empty() {
+            if self.learned_ignores.len() >= 128 {
+                self.learned_ignores.clear();
+            }
+            self.learned_ignores.insert(clean.to_owned());
+        }
+    }
+
+    fn is_suppressed(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        if self
+            .learned_ignores
+            .iter()
+            .any(|ig| trimmed == ig || ig.starts_with(trimmed))
+        {
+            return true;
+        }
+        !self.suppressed.is_empty()
+            && (candidate == self.suppressed || candidate.starts_with(&self.suppressed))
+    }
 }
 
 pub struct KeyEngine {
     shortcut: Shortcut,
+    auto_space: bool,
+    auto_live: bool,
+    layout_mode: ThaiLayout,
+    os_layouts: Vec<LayoutTable>,
+    last_thai_hkl: isize,
     pressed: [bool; 256],
     suppressed: [bool; 256],
     last_tap: Option<(u64, isize)>,
@@ -186,12 +336,18 @@ pub struct KeyEngine {
     last_key: u16,
     capture: Option<CaptureMode>,
     captured: Option<Result<Shortcut, &'static str>>,
+    pub buffer: TypingBuffer,
 }
 
 impl KeyEngine {
     pub fn new(shortcut: Shortcut) -> Self {
         Self {
             shortcut,
+            auto_space: false,
+            auto_live: false,
+            layout_mode: ThaiLayout::Auto,
+            os_layouts: vec![LayoutTable::kedmanee()],
+            last_thai_hkl: 0,
             pressed: [false; 256],
             suppressed: [false; 256],
             last_tap: None,
@@ -202,35 +358,155 @@ impl KeyEngine {
             last_key: 0,
             capture: None,
             captured: None,
+            buffer: TypingBuffer::default(),
         }
     }
+
+    pub fn set_auto_modes(&mut self, auto_space: bool, auto_live: bool) {
+        self.auto_space = auto_space;
+        self.auto_live = auto_live;
+    }
+
+    pub fn set_layout_mode(&mut self, mode: ThaiLayout) {
+        self.layout_mode = mode;
+    }
+
+    pub fn layout_mode(&self) -> ThaiLayout {
+        self.layout_mode
+    }
+
+    pub fn set_os_layouts(&mut self, layouts: Vec<LayoutTable>) {
+        if !layouts.is_empty() {
+            self.os_layouts = layouts;
+        }
+    }
+
+    pub fn candidate_layouts(&self, active_hkl: isize) -> Vec<LayoutTable> {
+        match self.layout_mode {
+            ThaiLayout::Auto => {
+                let mut list = self.os_layouts.clone();
+                if list.is_empty() {
+                    list.push(LayoutTable::kedmanee());
+                }
+                // Prioritize exact active Thai HKL, else most recently used Thai HKL
+                let preferred = if active_hkl != 0 && list.iter().any(|l| l.hkl == active_hkl) {
+                    active_hkl
+                } else {
+                    self.last_thai_hkl
+                };
+                if preferred != 0 {
+                    if let Some(pos) = list.iter().position(|l| l.hkl == preferred) {
+                        if pos > 0 {
+                            let item = list.remove(pos);
+                            list.insert(0, item);
+                        }
+                    }
+                }
+                list
+            }
+            specific => {
+                let mut table = LayoutTable::builtin(specific);
+                // Link to matching installed Windows Thai HKL if available
+                if let Some(installed) = self
+                    .os_layouts
+                    .iter()
+                    .find(|l| l.name == table.name)
+                    .or_else(|| self.os_layouts.first())
+                {
+                    table.hkl = installed.hkl;
+                    if installed.name == table.name {
+                        table.en = installed.en;
+                    }
+                }
+                vec![table]
+            }
+        }
+    }
+
     pub fn configure(&mut self, shortcut: Shortcut) {
         self.shortcut = shortcut;
         self.last_tap = None;
         self.capture = None;
         self.last_key = 0;
     }
+
     pub fn reset_tap(&mut self) {
         self.last_tap = None;
         self.clean_tap = false;
     }
+
     pub fn interrupt(&mut self) {
         self.reset_tap();
         self.last_key = 0;
         self.space_window = 0;
+        self.buffer.clear();
     }
+
+    pub fn note_conversion(
+        &mut self,
+        window: isize,
+        replacement: &str,
+        target: Target,
+        table: LayoutTable,
+        now: u64,
+        suppress_auto: bool,
+    ) {
+        self.buffer.sync_window(window);
+        let trimmed = replacement.trim_end_matches(' ');
+        if replacement.ends_with(' ') {
+            self.buffer.word.clear();
+            self.buffer.completed = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        } else {
+            self.buffer.word = trimmed.to_owned();
+            self.buffer.completed = None;
+        }
+        if suppress_auto {
+            self.buffer.suppressed = trimmed.to_owned();
+            self.buffer.learn_ignore(trimmed);
+        } else {
+            self.buffer.suppressed.clear();
+        }
+        if target == Target::Thai && table.hkl != 0 {
+            self.last_thai_hkl = table.hkl;
+        }
+        self.buffer.pending_target = Some((target, table, now));
+    }
+
+    pub fn clear_learned_ignores(&mut self) {
+        self.buffer.learned_ignores.clear();
+    }
+
+    pub fn manual_candidate(&self, window: isize) -> Option<(String, usize)> {
+        if self.buffer.window != window {
+            return None;
+        }
+        if !self.buffer.word.is_empty() {
+            let count = self.buffer.word.chars().count();
+            Some((self.buffer.word.clone(), count))
+        } else if let Some(prev) = &self.buffer.completed {
+            let with_space = format!("{prev} ");
+            let count = with_space.chars().count();
+            Some((with_space, count))
+        } else {
+            None
+        }
+    }
+
     pub fn begin_capture(&mut self, mode: CaptureMode) {
         self.capture = Some(mode);
         self.captured = None;
         self.reset_tap();
     }
+
     pub fn cancel_capture(&mut self) {
         self.capture = None;
         self.captured = None;
     }
+
     pub fn take_capture(&mut self) -> Option<Result<Shortcut, &'static str>> {
         self.captured.take()
     }
+
     pub fn modifiers(&self) -> u8 {
         let mut mask = 0;
         for key in [160, 161, 162, 163, 164, 165, 91, 92] {
@@ -241,6 +517,7 @@ impl KeyEngine {
         mask
     }
 
+    #[cfg(test)]
     pub fn event(
         &mut self,
         key: u16,
@@ -249,6 +526,22 @@ impl KeyEngine {
         foreground: isize,
         eligible: bool,
     ) -> Decision {
+        self.event_full(key, down, now, foreground, eligible, true, None, None, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn event_full(
+        &mut self,
+        key: u16,
+        down: bool,
+        now: u64,
+        foreground: isize,
+        eligible: bool,
+        allow_pause_hotkey: bool,
+        typed_char: Option<char>,
+        active_layout: Option<Target>,
+        active_hkl: isize,
+    ) -> Decision {
         let mut result = Decision::default();
         if key > 255 {
             return result;
@@ -256,6 +549,11 @@ impl KeyEngine {
         let was_down = self.pressed[key as usize];
         self.pressed[key as usize] = down;
         let mods = self.modifiers();
+
+        if active_layout == Some(Target::Thai) && active_hkl != 0 {
+            self.last_thai_hkl = active_hkl;
+        }
+
         if self.suppressed[key as usize] {
             if !down {
                 self.suppressed[key as usize] = false;
@@ -263,6 +561,7 @@ impl KeyEngine {
             result.consume = true;
             return result;
         }
+
         if let Some(mode) = self.capture {
             result.consume = true;
             result.invalidate = down;
@@ -272,7 +571,7 @@ impl KeyEngine {
             let candidate = match (mode, down, key) {
                 (_, true, 27) => {
                     self.capture = None;
-                    self.captured = Some(Err("Recording cancelled"));
+                    self.captured = Some(Err("ยกเลิกการตั้งคีย์ลัดแล้ว"));
                     result.recorded = true;
                     return result;
                 }
@@ -289,18 +588,32 @@ impl KeyEngine {
                 self.captured = Some(if candidate.valid() && !self.pressed[165] {
                     Ok(candidate)
                 } else {
-                    Err("Use left Alt or left/right Ctrl/Shift for single/double tap, or Ctrl/Alt + a key. Reserved shortcuts are unavailable.")
+                    Err("ใช้ Alt ซ้าย หรือ Ctrl/Shift ซ้าย-ขวา สำหรับโหมดแตะปุ่ม หรือใช้ Ctrl/Alt + ปุ่มอื่น (หรือ Shift+Backspace)")
                 });
                 result.recorded = true;
             }
             return result;
         }
+
+        // Global Pause / Resume hotkey: Ctrl + CapsLock (works even while paused!)
+        if allow_pause_hotkey && down && key == 20 && mods == CTRL && !self.pressed[165] {
+            result.consume = true;
+            result.invalidate = true;
+            self.suppressed[20] = true;
+            if !was_down {
+                result.toggle_pause = true;
+            }
+            self.interrupt();
+            return result;
+        }
+
         let component = match self.shortcut {
             Shortcut::Single(vk) | Shortcut::Double(vk) => key == vk,
             Shortcut::Chord { modifiers, .. } => {
                 modifier(key) != 0 && modifier(key) & modifiers != 0
             }
         };
+
         if down {
             result.typing = typing_key(key, mods);
             result.invalidate = !component;
@@ -309,14 +622,17 @@ impl KeyEngine {
                 self.space_window = foreground;
             }
         }
+
         if !eligible || self.pressed[165] || mods & WIN != 0 {
             if down {
                 result.invalidate = true;
             }
-            self.reset_tap();
-            self.last_key = 0;
+            self.interrupt();
             return result;
         }
+
+        self.buffer.sync_window(foreground);
+
         match self.shortcut {
             Shortcut::Single(vk) | Shortcut::Double(vk) => {
                 if down && key == vk && !was_down {
@@ -357,9 +673,183 @@ impl KeyEngine {
                         modifiers & ALT != 0 || modifiers & (CTRL | SHIFT) == (CTRL | SHIFT);
                     result.typing = false;
                     result.invalidate = false;
+                    return result;
                 }
             }
         }
+
+        // Maintain TypingBuffer & check Auto-Switch modes across candidate layout(s)
+        if down && !result.consume {
+            if key == 229
+                || (mods & (CTRL | ALT | WIN) != 0 && modifier(key) == 0)
+                || matches!(key, 9 | 27 | 33..=40 | 45 | 46)
+            {
+                self.buffer.clear();
+            } else if key == 8 && mods & (CTRL | ALT | WIN) == 0 {
+                if !self.buffer.word.is_empty() {
+                    self.buffer.word.pop();
+                    if self.buffer.suppressed.len() > self.buffer.word.len() {
+                        self.buffer.suppressed.clear();
+                    }
+                } else if let Some(prev) = self.buffer.completed.take() {
+                    self.buffer.word = prev;
+                }
+            } else if key == 13 && mods == 0 {
+                if self.auto_space
+                    && !self.buffer.word.is_empty()
+                    && !self.buffer.is_suppressed(&self.buffer.word)
+                {
+                    let candidates = self.candidate_layouts(active_hkl);
+                    if let Some((replacement, target, matched)) =
+                        detect_boundary_multi(&self.buffer.word, &candidates)
+                    {
+                        let matched = matched.clone();
+                        let backspaces = self.buffer.word.chars().count();
+                        let original = std::mem::take(&mut self.buffer.word);
+                        self.buffer.completed = None;
+                        if target == Target::Thai && matched.hkl != 0 {
+                            self.last_thai_hkl = matched.hkl;
+                        }
+                        let target_hkl = matched.hkl;
+                        let layout_name = matched.name;
+                        self.buffer.pending_target = Some((target, matched, now));
+                        result.consume = true;
+                        self.suppressed[13] = true;
+                        result.auto_action = Some(AutoAction {
+                            kind: AutoKind::Enter,
+                            original,
+                            replacement,
+                            backspaces,
+                            target,
+                            target_hkl,
+                            layout_name,
+                            emit_enter: true,
+                        });
+                        return result;
+                    }
+                }
+                self.buffer.clear();
+            } else if key == 32 && mods & (CTRL | ALT | WIN) == 0 {
+                if self.auto_space
+                    && mods == 0
+                    && !self.buffer.word.is_empty()
+                    && !self.buffer.is_suppressed(&self.buffer.word)
+                {
+                    let with_space = format!("{} ", self.buffer.word);
+                    let candidates = self.candidate_layouts(active_hkl);
+                    if let Some((replacement, target, matched)) =
+                        detect_boundary_multi(&with_space, &candidates)
+                    {
+                        let matched = matched.clone();
+                        let backspaces = self.buffer.word.chars().count();
+                        let original = std::mem::take(&mut self.buffer.word);
+                        let trimmed = replacement.trim_end_matches(' ').to_owned();
+                        self.buffer.completed = (!trimmed.is_empty()).then_some(trimmed);
+                        if target == Target::Thai && matched.hkl != 0 {
+                            self.last_thai_hkl = matched.hkl;
+                        }
+                        let target_hkl = matched.hkl;
+                        let layout_name = matched.name;
+                        self.buffer.pending_target = Some((target, matched, now));
+                        result.consume = true;
+                        self.suppressed[32] = true;
+                        result.auto_action = Some(AutoAction {
+                            kind: AutoKind::Space,
+                            original,
+                            replacement,
+                            backspaces,
+                            target,
+                            target_hkl,
+                            layout_name,
+                            emit_enter: false,
+                        });
+                        return result;
+                    }
+                }
+                if !self.buffer.word.is_empty() {
+                    self.buffer.completed = Some(std::mem::take(&mut self.buffer.word));
+                } else {
+                    self.buffer.completed = None;
+                }
+            } else if modifier(key) == 0 && mods & (CTRL | ALT | WIN) == 0 {
+                if let Some(mut ch) = typed_char {
+                    if !ch.is_control() {
+                        let mut remapped = false;
+                        if let Some((target, ref table, switched_at)) = self.buffer.pending_target {
+                            if now.saturating_sub(switched_at) <= PENDING_LAYOUT_MS
+                                && active_layout.is_some_and(|cur| cur != target)
+                            {
+                                ch = table.map_char(ch, target);
+                                remapped = true;
+                            } else if active_layout == Some(target)
+                                || now.saturating_sub(switched_at) > PENDING_LAYOUT_MS
+                            {
+                                self.buffer.pending_target = None;
+                            }
+                        }
+                        self.buffer.completed = None;
+                        // Treat opening/closing parens on English layout as clean token boundaries so "(l;ylfu)" -> "(สวัสดี)"
+                        if self.buffer.word.is_empty()
+                            && active_layout == Some(Target::English)
+                            && matches!(ch, '(' | ')' | '"' | '“' | '”')
+                        {
+                            return result;
+                        }
+                        if active_layout == Some(Target::English) && ch == ')' && !self.buffer.word.is_empty() {
+                            self.buffer.clear();
+                            return result;
+                        }
+                        let prior_chars = self.buffer.word.chars().count();
+                        if prior_chars < 512 {
+                            self.buffer.word.push(ch);
+                        } else {
+                            self.buffer.word.clear();
+                        }
+
+                        if self.auto_live
+                            && !self.buffer.word.is_empty()
+                            && !self.buffer.is_suppressed(&self.buffer.word)
+                        {
+                            let candidates = self.candidate_layouts(active_hkl);
+                            if let Some((replacement, target, matched)) =
+                                detect_live_multi(&self.buffer.word, &candidates)
+                            {
+                                let matched = matched.clone();
+                                let original = self.buffer.word.clone();
+                                self.buffer.word = replacement.clone();
+                                if target == Target::Thai && matched.hkl != 0 {
+                                    self.last_thai_hkl = matched.hkl;
+                                }
+                                let target_hkl = matched.hkl;
+                                let layout_name = matched.name;
+                                self.buffer.pending_target = Some((target, matched, now));
+                                result.consume = true;
+                                self.suppressed[key as usize] = true;
+                                result.auto_action = Some(AutoAction {
+                                    kind: AutoKind::Live,
+                                    original,
+                                    replacement,
+                                    backspaces: prior_chars,
+                                    target,
+                                    target_hkl,
+                                    layout_name,
+                                    emit_enter: false,
+                                });
+                                return result;
+                            }
+                        }
+
+                        if remapped {
+                            result.consume = true;
+                            self.suppressed[key as usize] = true;
+                            result.remap_char = Some(ch);
+                            return result;
+                        }
+                    }
+                }
+            }
+        }
+
         result.completed_space = !down
             && key == 32
             && was_down
@@ -374,6 +864,7 @@ impl KeyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn hardware_generic_modifiers_keep_the_correct_side() {
         assert_eq!(normalize_modifier(18, 0, false), 164);
@@ -381,10 +872,221 @@ mod tests {
         assert_eq!(normalize_modifier(17, 0, true), 163);
         assert_eq!(normalize_modifier(16, 0x36, false), 161);
     }
+
     fn tap(e: &mut KeyEngine, key: u16, time: u64, window: isize) -> Decision {
         e.event(key, true, time, window, true);
         e.event(key, false, time + 20, window, true)
     }
+
+    #[test]
+    fn shift_backspace_and_ctrl_capslock_pause_work() {
+        assert!(Shortcut::SHIFT_BACKSPACE.valid());
+        assert_eq!(Shortcut::SHIFT_BACKSPACE.label(), "Shift+Backspace");
+        assert_eq!(
+            Shortcut::parse(&Shortcut::SHIFT_BACKSPACE.encode()),
+            Some(Shortcut::SHIFT_BACKSPACE)
+        );
+        assert!(!Shortcut::Chord {
+            modifiers: SHIFT,
+            key: 65
+        }
+        .valid());
+
+        let mut e = KeyEngine::new(Shortcut::SHIFT_BACKSPACE);
+        e.event(160, true, 0, 1, true);
+        let trig = e.event(8, true, 1, 1, true);
+        assert!(trig.trigger && trig.consume);
+        assert!(e.event(8, false, 2, 1, true).consume);
+        e.event(160, false, 3, 1, true);
+
+        e.event(162, true, 10, 1, false);
+        let pause_dec = e.event_full(20, true, 11, 1, false, true, None, None, 0);
+        assert!(pause_dec.toggle_pause && pause_dec.consume);
+        assert!(e.event_full(20, false, 12, 1, false, true, None, None, 0).consume);
+    }
+
+    #[test]
+    fn live_auto_switch_works_across_multiple_installed_thai_layouts_with_pending_remap() {
+        let mut e = KeyEngine::new(Shortcut::Double(164));
+        e.set_auto_modes(true, true);
+        let mut ked = LayoutTable::kedmanee();
+        ked.hkl = 0x1001;
+        let mut man = LayoutTable::manoonchai();
+        man.hkl = 0x2002;
+        e.set_os_layouts(vec![ked, man]);
+
+        // User has BOTH Kedmanee & Manoonchai installed, types "c,thp" ("ทดสอบ" in Manoonchai!)
+        for (i, (vk, ch)) in [(67, 'c'), (188, ','), (84, 't'), (72, 'h')]
+            .into_iter()
+            .enumerate()
+        {
+            let t = i as u64 * 20;
+            let d = e.event_full(
+                vk,
+                true,
+                t,
+                1,
+                true,
+                true,
+                Some(ch),
+                Some(Target::English),
+                0x0409,
+            );
+            assert!(!d.consume && d.auto_action.is_none());
+            e.event_full(
+                vk,
+                false,
+                t + 5,
+                1,
+                true,
+                true,
+                None,
+                Some(Target::English),
+                0x0409,
+            );
+        }
+        let fifth = e.event_full(
+            80,
+            true,
+            100,
+            1,
+            true,
+            true,
+            Some('p'),
+            Some(Target::English),
+            0x0409,
+        );
+        assert!(fifth.consume);
+        let action = fifth.auto_action.expect("should auto-detect Manoonchai ทดสอบ");
+        assert_eq!(action.replacement, "ทดสอบ");
+        assert_eq!(action.target_hkl, 0x2002); // Switches specifically to Manoonchai HKL!
+        assert_eq!(action.layout_name, "มนูญชัย (Manoonchai)");
+        assert_eq!(action.backspaces, 4);
+        assert!(e
+            .event_full(
+                80,
+                false,
+                105,
+                1,
+                true,
+                true,
+                None,
+                Some(Target::English),
+                0x0409
+            )
+            .consume);
+
+        // Next key ('n' -> 'ค' on Manoonchai!) arrives 10ms later before OS HKL switches:
+        let next = e.event_full(
+            78,
+            true,
+            115,
+            1,
+            true,
+            true,
+            Some('n'),
+            Some(Target::English),
+            0x0409,
+        );
+        assert!(next.consume);
+        assert_eq!(next.remap_char, Some('ค'));
+        assert_eq!(e.buffer.word, "ทดสอบค");
+    }
+
+    #[test]
+    fn opening_parenthesis_and_session_learned_undo_persist_across_words() {
+        let mut e = KeyEngine::new(Shortcut::Double(164));
+        e.set_auto_modes(true, true);
+
+        // Type "(l;ylfu" -> '(' stays untouched, "l;ylf" triggers at char 5 (4 backspaces) and 'u' remaps to 'ี'!
+        e.event_full(57, true, 0, 1, true, true, Some('('), Some(Target::English), 0);
+        e.event_full(57, false, 5, 1, true, true, None, Some(Target::English), 0);
+        for (i, (vk, ch)) in [(76, 'l'), (186, ';'), (89, 'y'), (76, 'l')]
+            .into_iter()
+            .enumerate()
+        {
+            let t = 10 + i as u64 * 15;
+            e.event_full(vk, true, t, 1, true, true, Some(ch), Some(Target::English), 0);
+            e.event_full(vk, false, t + 5, 1, true, true, None, Some(Target::English), 0);
+        }
+        let f_dec = e.event_full(70, true, 80, 1, true, true, Some('f'), Some(Target::English), 0);
+        let act = f_dec.auto_action.expect("should convert l;ylf inside parens");
+        assert_eq!(act.replacement, "สวัสด");
+        assert_eq!(act.backspaces, 4); // '(' was NOT deleted!
+        e.event_full(70, false, 85, 1, true, true, None, Some(Target::English), 0);
+
+        let u_dec = e.event_full(85, true, 95, 1, true, true, Some('u'), Some(Target::English), 0);
+        assert_eq!(u_dec.remap_char, Some('ี'));
+        assert_eq!(e.buffer.word, "สวัสดี");
+        e.event_full(85, false, 100, 1, true, true, None, Some(Target::English), 0);
+
+        // Undo learns to ignore "l;ylfu" (and its prefixes!) even after switching windows!
+        e.note_conversion(1, "l;ylfu", Target::English, LayoutTable::kedmanee(), 120, true);
+        e.interrupt();
+        for (i, (vk, ch)) in [
+            (76, 'l'),
+            (186, ';'),
+            (89, 'y'),
+            (76, 'l'),
+            (70, 'f'),
+            (85, 'u'),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = 200 + i as u64 * 15;
+            let d = e.event_full(vk, true, t, 2, true, true, Some(ch), Some(Target::English), 0);
+            assert!(d.auto_action.is_none());
+            e.event_full(vk, false, t + 5, 2, true, true, None, Some(Target::English), 0);
+        }
+    }
+
+    #[test]
+    fn space_and_enter_boundary_auto_switch_and_anti_loop_suppression() {
+        let mut e = KeyEngine::new(Shortcut::Double(164));
+        e.set_auto_modes(true, false);
+
+        for (i, (vk, ch)) in [(87, 'w'), (70, 'f'), (72, 'h')].into_iter().enumerate() {
+            let t = i as u64 * 20;
+            e.event_full(vk, true, t, 1, true, true, Some(ch), Some(Target::English), 0);
+            e.event_full(vk, false, t + 5, 1, true, true, None, Some(Target::English), 0);
+        }
+        let sp = e.event_full(32, true, 80, 1, true, true, Some(' '), Some(Target::English), 0);
+        assert!(sp.consume);
+        assert!(e.event_full(32, false, 85, 1, true, true, None, Some(Target::English), 0).consume);
+        let action = sp.auto_action.unwrap();
+        assert_eq!(action.kind, AutoKind::Space);
+        assert_eq!(action.replacement, "ได้ ");
+        assert_eq!(action.backspaces, 3);
+
+        e.note_conversion(1, "wfh", Target::English, LayoutTable::kedmanee(), 100, true);
+        let sp2 = e.event_full(
+            32,
+            true,
+            120,
+            1,
+            true,
+            true,
+            Some(' '),
+            Some(Target::English),
+            0,
+        );
+        assert!(!sp2.consume && sp2.auto_action.is_none());
+
+        e.interrupt();
+        e.event_full(190, true, 200, 1, true, true, Some('.'), Some(Target::English), 0);
+        e.event_full(190, false, 205, 1, true, true, None, Some(Target::English), 0);
+        e.event_full(48, true, 210, 1, true, true, Some('0'), Some(Target::English), 0);
+        e.event_full(48, false, 215, 1, true, true, None, Some(Target::English), 0);
+        let ent = e.event_full(13, true, 220, 1, true, true, None, Some(Target::English), 0);
+        assert!(ent.consume);
+        let ent_act = ent.auto_action.unwrap();
+        assert_eq!(ent_act.kind, AutoKind::Enter);
+        assert_eq!(ent_act.replacement, "ใจ");
+        assert_eq!(ent_act.backspaces, 2);
+        assert!(ent_act.emit_enter);
+    }
+
     #[test]
     fn double_alt_requires_clean_taps_same_window_and_deadline() {
         let mut e = KeyEngine::new(Shortcut::Double(164));
@@ -399,6 +1101,7 @@ mod tests {
         let result = e.event(164, false, 1703, 2, true);
         assert!(!result.trigger && !result.cancel_alt_menu);
     }
+
     #[test]
     fn second_tap_deadline_measures_the_gap_not_the_second_hold() {
         let mut e = KeyEngine::new(Shortcut::Double(164));
@@ -415,6 +1118,7 @@ mod tests {
         e.event(164, true, 2100, 1, true);
         assert!(!e.event(164, false, 2501, 1, true).trigger);
     }
+
     #[test]
     fn single_tap_fires_on_release_without_breaking_chords_or_focus_guards() {
         for key in 160..=164 {
@@ -448,6 +1152,7 @@ mod tests {
         e.event(162, false, 2, 1, true);
         assert!(!e.event(164, false, 3, 1, true).trigger);
     }
+
     #[test]
     fn single_capture_and_configuration_round_trip() {
         let mut e = KeyEngine::new(Shortcut::Double(164));
@@ -466,6 +1171,7 @@ mod tests {
             assert!(Shortcut::parse(value).is_none());
         }
     }
+
     #[test]
     fn chord_ignores_repeat_preserves_other_chords_and_undo_generation() {
         let mut e = KeyEngine::new(Shortcut::Chord {
@@ -479,6 +1185,7 @@ mod tests {
         assert!(e.event(32, false, 3, 1, true).consume);
         assert!(e.event(67, true, 4, 1, true).invalidate);
     }
+
     #[test]
     fn typing_filter_and_space_completion_exclude_navigation_and_shortcuts() {
         assert!(typing_key(65, SHIFT));
@@ -494,6 +1201,7 @@ mod tests {
         e.interrupt();
         assert!(!e.event(32, false, 21, 1, true).completed_space);
     }
+
     #[test]
     fn captures_chord_and_rejects_reserved_and_altgr() {
         let mut e = KeyEngine::new(Shortcut::Double(164));
@@ -525,6 +1233,7 @@ mod tests {
             assert_eq!(Shortcut::parse(&shortcut.encode()), Some(shortcut));
         }
     }
+
     #[test]
     fn alt_chord_marks_menu_suppression_and_long_holds_are_not_double_taps() {
         let mut e = KeyEngine::new(Shortcut::Chord {
