@@ -876,16 +876,18 @@ unsafe fn request_layout_switch(foreground: HWND, focus: isize, layout: HKL) {
     if layout.0.is_null() {
         return;
     }
-    let focus_hwnd = HWND(focus as *mut _);
-    if focus != 0 && focus_hwnd != foreground && IsWindow(Some(focus_hwnd)).as_bool() {
+    // Post WM_INPUTLANGCHANGEREQUEST to the focused child window (e.g. Windows 11 Notepad's
+    // RichEditD2DPT tab thread or UWP CoreWindow), and also to the top-level window if distinct.
+    if focus != 0 {
+        let f_hwnd = HWND(focus as *mut _);
         let _ = PostMessageW(
-            Some(focus_hwnd),
+            Some(f_hwnd),
             WM_INPUTLANGCHANGEREQUEST,
             WPARAM(0),
             LPARAM(layout.0 as isize),
         );
     }
-    if !foreground.0.is_null() {
+    if !foreground.0.is_null() && foreground.0 as isize != focus {
         let _ = PostMessageW(
             Some(foreground),
             WM_INPUTLANGCHANGEREQUEST,

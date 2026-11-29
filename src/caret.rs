@@ -12,23 +12,6 @@ const MAX_WORD: usize = 512;
 const EM_GETSEL_MSG: u32 = 0x00B0;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const EM_REPLACESEL_MSG: u32 = 0x00C2;
-const EM_GETTEXTEX_MSG: u32 = 0x045E;
-const EM_GETTEXTLENGTHEX_MSG: u32 = 0x045F;
-
-#[repr(C)]
-struct GetTextLengthEx {
-    flags: u32,
-    codepage: u32,
-}
-
-#[repr(C)]
-struct GetTextEx {
-    cb: u32,
-    flags: u32,
-    codepage: u32,
-    lp_default_char: *const u8,
-    lp_used_def_char: *mut i32,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadMode {
@@ -38,6 +21,10 @@ pub enum ReadMode {
 }
 
 pub unsafe fn native_message(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<usize> {
+    assert!(
+        msg < 0x0400,
+        "Never send >= WM_USER messages cross-process (unmarshalled pointers crash target apps)"
+    );
     let mut result = 0;
     (SendMessageTimeoutW(
         hwnd,
@@ -52,76 +39,66 @@ pub unsafe fn native_message(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Opti
         .then_some(result)
 }
 
-fn is_richedit_hwnd(hwnd: HWND) -> bool {
+fn window_class_name(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
     let mut buf = [0u16; 64];
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
-    if len <= 0 {
-        return false;
-    }
-    String::from_utf16_lossy(&buf[..len as usize])
-        .to_ascii_lowercase()
-        .starts_with("richedit")
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn is_richedit_hwnd(hwnd: HWND) -> bool {
+    window_class_name(hwnd).is_some_and(|c| c.to_ascii_lowercase().starts_with("richedit"))
+}
+
+fn is_native_editor_hwnd(hwnd: HWND) -> bool {
+    window_class_name(hwnd).is_some_and(|c| native_editor(&c))
 }
 
 pub unsafe fn native_selection_snapshot(hwnd: HWND) -> Option<(Vec<u16>, usize, usize)> {
-    let mut sel_start: u32 = 0;
-    let mut sel_end: u32 = 0;
-    native_message(
-        hwnd,
-        EM_GETSEL_MSG,
-        (&mut sel_start as *mut u32) as usize,
-        (&mut sel_end as *mut u32) as isize,
-    )?;
-    let (start, end) = (sel_start as usize, sel_end as usize);
+    // Only use system-marshalled messages (< 0x0400) and zero-pointer EM_GETSEL(0, 0)
+    // so external processes like Windows 11 Notepad (RichEditD2DPT) never fault!
+    let length = native_message(hwnd, WM_GETTEXTLENGTH, 0, 0)?;
+    if length > 65534 {
+        return None;
+    }
+    let selection = native_message(hwnd, EM_GETSEL_MSG, 0, 0)?;
+    if (selection as u32) == u32::MAX {
+        return None;
+    }
+    let start = selection & 0xffff;
+    let end = (selection >> 16) & 0xffff;
     if start > end {
         return None;
     }
+    let mut text = vec![0u16; length + 2];
+    let copied = native_message(hwnd, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize)?;
+    if copied > length + 1 {
+        return None;
+    }
+    text.truncate(copied);
 
     if is_richedit_hwnd(hwnd) {
-        // Use EM_GETTEXTEX with GT_DEFAULT (0) and UTF-16 (1200) so CRLF counts as '\r' (1 unit),
-        // matching RichEdit's EM_GETSEL and EM_SETSEL character indices on multi-line text!
-        let gtl = GetTextLengthEx {
-            flags: 0,
-            codepage: 1200,
-        };
-        let length = native_message(
-            hwnd,
-            EM_GETTEXTLENGTHEX_MSG,
-            (&gtl as *const GetTextLengthEx) as usize,
-            0,
-        )?;
-        if length <= 65534 && end <= length {
-            let mut text = vec![0u16; length + 2];
-            let gte = GetTextEx {
-                cb: (text.len() * 2) as u32,
-                flags: 0,
-                codepage: 1200,
-                lp_default_char: std::ptr::null(),
-                lp_used_def_char: std::ptr::null_mut(),
-            };
-            if let Some(copied) = native_message(
-                hwnd,
-                EM_GETTEXTEX_MSG,
-                (&gte as *const GetTextEx) as usize,
-                text.as_mut_ptr() as isize,
-            ) {
-                if copied <= length && end <= copied {
-                    text.truncate(copied);
-                    return Some((text, start, end));
-                }
+        // RichEdit 2.0+ (including Windows 11 Notepad's RichEditD2DPT) counts "\r\n" as 1 unit ('\r')
+        // in EM_GETSEL/EM_SETSEL while WM_GETTEXT returns "\r\n". Normalize safely in our own memory!
+        let mut normalized = Vec::with_capacity(text.len());
+        let mut i = 0;
+        while i < text.len() {
+            if text[i] == 0x000D && i + 1 < text.len() && text[i + 1] == 0x000A {
+                normalized.push(0x000D);
+                i += 2;
+            } else {
+                normalized.push(text[i]);
+                i += 1;
             }
         }
+        text = normalized;
     }
 
-    let length = native_message(hwnd, WM_GETTEXTLENGTH, 0, 0)?;
-    if length > 65534 || end > length {
+    if end > text.len() {
         return None;
     }
-    let mut text = vec![0u16; length + 1];
-    if native_message(hwnd, WM_GETTEXT, text.len(), text.as_mut_ptr() as isize)? != length {
-        return None;
-    }
-    text.truncate(length);
     Some((text, start, end))
 }
 
@@ -169,7 +146,7 @@ unsafe fn replace_native_selection(hwnd: HWND, replacement: &str) -> bool {
         return false;
     }
     let text: Vec<u16> = replacement.encode_utf16().chain(Some(0)).collect();
-    // EM_REPLACESEL is marshalled by Windows and inserts the full UTF-16 span, including leading marks.
+    // EM_REPLACESEL (0x00C2 < WM_USER) is marshalled by Windows kernel across processes.
     native_message(hwnd, EM_REPLACESEL_MSG, 1, text.as_ptr() as isize).is_some()
 }
 
@@ -215,7 +192,7 @@ enum Selection {
 
 pub struct Word {
     pub text: String,
-    focused: IUIAutomationElement,
+    focused: Option<IUIAutomationElement>,
     selection: Selection,
     mode: ReadMode,
 }
@@ -246,11 +223,7 @@ impl Word {
         after: &Word,
         replacement: &str,
     ) -> windows::core::Result<bool> {
-        if after.text != replacement
-            || !automation
-                .CompareElements(&self.focused, &after.focused)?
-                .as_bool()
-        {
+        if after.text != replacement {
             return Ok(false);
         }
         match (&self.selection, &after.selection) {
@@ -271,6 +244,12 @@ impl Word {
                 && native_after(snapshot, *end, end.saturating_sub(*start), replacement)
                     .is_some_and(|(text, caret)| text == *actual && caret == *position)),
             (Selection::Accessible { range, .. }, Selection::Accessible { range: actual, .. }) => {
+                let (Some(f1), Some(f2)) = (&self.focused, &after.focused) else {
+                    return Ok(false);
+                };
+                if !automation.CompareElements(f1, f2)?.as_bool() {
+                    return Ok(false);
+                }
                 Ok(range.CompareEndpoints(
                     TextPatternRangeEndpoint_Start,
                     actual,
@@ -286,12 +265,7 @@ impl Word {
         automation: &IUIAutomation,
         foreground: HWND,
     ) -> windows::core::Result<bool> {
-        if GetForegroundWindow() != foreground
-            || self.focused.CurrentIsPassword()?.as_bool()
-            || !automation
-                .CompareElements(&self.focused, &automation.GetFocusedElement()?)?
-                .as_bool()
-        {
+        if GetForegroundWindow() != foreground {
             return Ok(false);
         }
         match &self.selection {
@@ -301,7 +275,15 @@ impl Word {
                 start,
                 end,
             } => {
-                if gui_focus(foreground).is_none_or(|f| !f.hwndFocus.0.is_null() && f.hwndFocus != *hwnd) {
+                if GetWindowLongPtrW(*hwnd, GWL_STYLE) as u32
+                    & (ES_PASSWORD as u32 | ES_READONLY as u32)
+                    != 0
+                {
+                    return Ok(false);
+                }
+                if gui_focus(foreground)
+                    .is_none_or(|f| !f.hwndFocus.0.is_null() && f.hwndFocus != *hwnd)
+                {
                     return Ok(false);
                 }
                 Ok(native_word_mode(*hwnd, self.mode).is_some_and(
@@ -315,6 +297,16 @@ impl Word {
                 selected,
                 range,
             } => {
+                let Some(focused) = &self.focused else {
+                    return Ok(false);
+                };
+                if focused.CurrentIsPassword()?.as_bool()
+                    || !automation
+                        .CompareElements(focused, &automation.GetFocusedElement()?)?
+                        .as_bool()
+                {
+                    return Ok(false);
+                }
                 let current = pattern.GetSelection()?;
                 if current.Length()? != 1 {
                     return Ok(false);
@@ -340,7 +332,6 @@ impl Word {
         automation: &IUIAutomation,
         foreground: HWND,
     ) -> windows::core::Result<bool> {
-        // Allow VK_SHIFT (e.g., Shift+Backspace shortcut!), block only Ctrl/Alt/Win
         if !self.is_current(automation, foreground)?
             || [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
                 .iter()
@@ -355,17 +346,8 @@ impl Word {
                 if native_message(*hwnd, EM_SETSEL_MSG, *start, *end as isize).is_none() {
                     return Ok(false);
                 }
-                let mut actual_start: u32 = 0;
-                let mut actual_end: u32 = 0;
-                Ok(native_message(
-                    *hwnd,
-                    EM_GETSEL_MSG,
-                    (&mut actual_start as *mut u32) as usize,
-                    (&mut actual_end as *mut u32) as isize,
-                )
-                .is_some()
-                    && actual_start as usize == *start
-                    && actual_end as usize == *end)
+                Ok(native_message(*hwnd, EM_GETSEL_MSG, 0, 0)
+                    .is_some_and(|s| (s & 0xffff) == *start && ((s >> 16) & 0xffff) == *end))
             }
             Selection::Accessible { range, pattern, .. } => {
                 range.Select()?;
@@ -472,6 +454,26 @@ pub unsafe fn read_word_mode(
     if foreground.0.is_null() || GetForegroundWindow() != foreground {
         return Ok(None);
     }
+    // Zero-UIA fast path for Win32 Edit & RichEdit (including Windows 11 Notepad's RichEditD2DPT):
+    // avoids background-thread IUIAutomationTextPattern races against Direct2D RichEdit rendering.
+    if let Some(info) = gui_focus(foreground) {
+        let hwnd = info.hwndFocus;
+        if is_native_editor_hwnd(hwnd) {
+            return Ok(
+                native_word_mode(hwnd, mode).map(|(snapshot, start, end, text)| Word {
+                    mode,
+                    text,
+                    focused: None,
+                    selection: Selection::Native {
+                        hwnd,
+                        snapshot,
+                        start,
+                        end,
+                    },
+                }),
+            );
+        }
+    }
     let focused = automation.GetFocusedElement()?;
     if focused.CurrentIsPassword()?.as_bool() {
         return Ok(None);
@@ -479,28 +481,22 @@ pub unsafe fn read_word_mode(
     let class = focused.CurrentClassName()?.to_string();
     if native_editor(&class) {
         let hwnd = focused.CurrentNativeWindowHandle()?;
-        if !hwnd.0.is_null()
-            && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & (ES_PASSWORD as u32 | ES_READONLY as u32)
-                != 0
-        {
+        if hwnd.0.is_null() {
             return Ok(None);
         }
-        if let Some((snapshot, start, end, text)) = native_word_mode(hwnd, mode) {
-            return Ok(Some(Word {
+        return Ok(
+            native_word_mode(hwnd, mode).map(|(snapshot, start, end, text)| Word {
                 mode,
                 text,
-                focused,
+                focused: Some(focused),
                 selection: Selection::Native {
                     hwnd,
                     snapshot,
                     start,
                     end,
                 },
-            }));
-        }
-        if class.eq_ignore_ascii_case("edit") {
-            return Ok(None);
-        }
+            }),
+        );
     }
     let Ok(raw_pattern) = focused.GetCurrentPattern(UIA_TextPatternId) else {
         return Ok(None);
@@ -511,7 +507,6 @@ pub unsafe fn read_word_mode(
         return Ok(None);
     }
     let selected = selections.GetElement(0)?;
-    // Only reject if provider explicitly reports VARIANT_TRUE for IsReadOnly (many apps return VT_UNKNOWN/NotSupported!)
     if let Ok(mut read_only) = selected.GetAttributeValue(UIA_IsReadOnlyAttributeId) {
         let explicitly_readonly = read_only.Anonymous.Anonymous.vt == VT_BOOL
             && read_only.Anonymous.Anonymous.Anonymous.boolVal == VARIANT_TRUE;
@@ -530,7 +525,7 @@ pub unsafe fn read_word_mode(
         return Ok(Some(Word {
             mode,
             text: sel_text,
-            focused,
+            focused: Some(focused),
             selection: Selection::Accessible {
                 pattern,
                 selected,
@@ -597,7 +592,7 @@ pub unsafe fn read_word_mode(
     Ok(Some(Word {
         mode,
         text,
-        focused,
+        focused: Some(focused),
         selection: Selection::Accessible {
             pattern,
             selected,
@@ -635,7 +630,6 @@ mod history_tests {
             );
             assert!(native_word_mode(hwnd, ReadMode::Current).is_none());
 
-            // Highlighted/selected text mode works on multi-word phrase
             native_message(hwnd, EM_SETSEL_MSG, 7, 11).unwrap();
             assert_eq!(
                 native_word_mode(hwnd, ReadMode::Selected).unwrap().3,
@@ -684,11 +678,9 @@ mod history_tests {
             )
             .unwrap();
 
-            // Multi-line text with CRLF: line 2 conversion must align 1-to-1 with RichEdit offsets!
             let multi = "บรรทัดแรก\r\nบรรทัดสอง\r\nc]h;";
             let text_w: Vec<u16> = multi.encode_utf16().chain(Some(0)).collect();
             SetWindowTextW(hwnd, windows::core::PCWSTR(text_w.as_ptr())).unwrap();
-            // Move caret to end (-1 / large index)
             native_message(hwnd, EM_SETSEL_MSG, 1000, 1000).unwrap();
             let (_, start, end, word) = native_word_mode(hwnd, ReadMode::Current).unwrap();
             assert_eq!(word, "c]h;");
@@ -783,5 +775,132 @@ mod history_tests {
             let _ = DestroyWindow(hwnd);
             let _ = FreeLibrary(library);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "Never send >= WM_USER messages cross-process")]
+    fn native_message_forbids_unmarshalled_wm_user_messages() {
+        unsafe {
+            let _ = native_message(HWND::default(), 0x045F, 0, 0);
+        }
+    }
+
+    #[test]
+    fn cross_process_richedit_never_crashes_target_process_and_keeps_offsets_exact() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        if std::env::var("THAIFLIP_CROSS_PROCESS_RICHEDIT_CHILD").as_deref() == Ok("1") {
+            unsafe {
+                let library = windows::Win32::System::LibraryLoader::LoadLibraryW(
+                    windows::core::w!("Msftedit.dll"),
+                )
+                .unwrap();
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("RICHEDIT50W"),
+                    windows::core::w!(""),
+                    WINDOW_STYLE(ES_MULTILINE as u32 | ES_AUTOHSCROLL as u32),
+                    0,
+                    0,
+                    320,
+                    120,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let initial = "บรรทัดแรก\r\n\r\nบรรทัดสาม l;ylfu";
+                let text_w: Vec<u16> = initial.encode_utf16().chain(Some(0)).collect();
+                SetWindowTextW(hwnd, windows::core::PCWSTR(text_w.as_ptr())).unwrap();
+                native_message(hwnd, EM_SETSEL_MSG, 1000, 1000).unwrap();
+                SetTimer(Some(hwnd), 1, 5000, None);
+
+                println!("CHILD_HWND={}", hwnd.0 as usize);
+                let _ = std::io::stdout().flush();
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    if msg.message == WM_CLOSE || msg.message == WM_TIMER {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = DestroyWindow(hwnd);
+                let _ = FreeLibrary(library);
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "caret::history_tests::cross_process_richedit_never_crashes_target_process_and_keeps_offsets_exact",
+                "--nocapture",
+            ])
+            .env("THAIFLIP_CROSS_PROCESS_RICHEDIT_CHILD", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut child_hwnd_val = 0usize;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if let Some(rest) = line.trim().strip_prefix("CHILD_HWND=") {
+                child_hwnd_val = rest.parse::<usize>().unwrap();
+                break;
+            }
+            line.clear();
+        }
+        assert_ne!(child_hwnd_val, 0, "Child RichEdit HWND was not received");
+        let child_hwnd = HWND(child_hwnd_val as *mut _);
+
+        unsafe {
+            // 1. Read Current word across process boundaries (previously crashed with 0xC0000005!)
+            let (_, start, end, word) =
+                native_word_mode(child_hwnd, ReadMode::Current).expect("cross-process read failed");
+            assert_eq!(word, " l;ylfu");
+            let replacement = crate::convert::convert(&word).unwrap().0;
+            assert_eq!(replacement, " สวัสดี");
+
+            // 2. Select and replace across process boundaries on line 3 after empty line
+            native_message(child_hwnd, EM_SETSEL_MSG, start, end as isize).unwrap();
+            assert!(replace_native_selection(child_hwnd, &replacement));
+
+            // 3. Snapshot across processes and verify exact multi-line CRLF normalization
+            let (after_buf, sel_s, sel_e) = native_selection_snapshot(child_hwnd).unwrap();
+            assert_eq!(sel_s, sel_e);
+            assert_eq!(
+                String::from_utf16(&after_buf).unwrap(),
+                "บรรทัดแรก\r\rบรรทัดสาม สวัสดี"
+            );
+
+            // 4. Read Selected mode across processes
+            let th_len = "สวัสดี".encode_utf16().count();
+            native_message(
+                child_hwnd,
+                EM_SETSEL_MSG,
+                sel_e - th_len,
+                sel_e as isize,
+            )
+            .unwrap();
+            let (_, _, _, selected_word) =
+                native_word_mode(child_hwnd, ReadMode::Selected).unwrap();
+            assert_eq!(selected_word, "สวัสดี");
+
+            // 5. Tell child process to exit cleanly and verify 0 exit status (no Access Violation!)
+            let _ = PostMessageW(Some(child_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "Child RichEdit process crashed or exited abnormally: {status:?}"
+        );
     }
 }

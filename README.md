@@ -68,6 +68,14 @@
 
 ---
 
+## 📥 ดาวน์โหลด
+
+[ดาวน์โหลด ThaiFlip v0.2.0 สำหรับ Windows x64](https://github.com/chatchai98/ThaiFlip/releases/download/v0.2.0/ThaiFlip-v0.2.0-windows-x64.zip) แล้วแตก ZIP ทั้งโฟลเดอร์ก่อนเปิด `ThaiFlip.exe` (สามารถก๊อปเฉพาะไฟล์ `ThaiFlip.exe` ไปใช้งานแบบพกพาได้เช่นกัน)
+
+[ซอร์สโค้ดบน GitHub](https://github.com/chatchai98/ThaiFlip) · [Release ทั้งหมด](https://github.com/chatchai98/ThaiFlip/releases)
+
+---
+
 ## 🛠️ Build และทดสอบจากซอร์สโค้ด
 
 ต้องมี Windows x64, Rust stable และ Visual Studio C++ Build Tools / Windows SDK (สำหรับ `rc.exe`):
@@ -77,7 +85,7 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-ไฟล์ที่ได้จะอยู่ที่ `target/release/thaiflip.exe`
+ไฟล์ที่ได้จะอยู่ที่ `target/release/thaiflip.exe` (ทดสอบผ่าน 61 รายการ รวมการทดสอบ RichEdit ข้ามโปรเซส; ข้าม interactive desktop 1 รายการ)
 
 ---
 

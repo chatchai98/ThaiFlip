@@ -3,9 +3,10 @@ Author: Chatchai Jomta
 License: MIT
 Contact: chatchai.j98@gmail.com
 
-52+ unit & Win32 UI tests pass; 1 interactive desktop test ignored.
+61 unit & Win32 UI tests pass (including cross-process RichEdit test); 1 interactive desktop test ignored.
 New v0.2.0 coverage & fixes:
+- Multi-layout Thai/English auto-detection (`convert.rs`, `app.rs`) supporting Kedmanee, Pattachote, Manoonchai, and custom installed Windows `HKL` keyboard layouts.
 - Smart Thai/English orthographic + phonotactic + compound word detector (`detector.rs`) supporting unspaced Thai sentences, symbol-mapped Thai words (`คง`, `ลง`, `ใจ`, `ถุง`, `ลุง`), and code/URL/collision guards (`ทำ`/`me`, `นา`/`ok`, `go;`).
 - Real-time low-level keystroke buffer (`TypingBuffer` in `input.rs`) with atomic FIFO replacement for Live Mid-Typing Auto-Switch (`auto_live`), Boundary Space/Enter Auto-Switch (`auto`), `Ctrl+CapsLock` pause/resume hotkey, and `Shift+Backspace` shortcut support.
-- Fixed multi-line RichEdit CRLF selection offset mismatch (`EM_GETTEXTEX`), UIA `IsReadOnly` false rejections, selected-text conversion (`ReadMode::Selected` + safe clipboard-preserving fallback), cross-thread focus (`GetGUIThreadInfo(0)`), and all English/Thai `HKL` layout variants (`caret.rs`, `app.rs`).
-- Redesigned bilingual/Thai Settings & Control Panel (`settings_window.rs`) with live-preview checkboxes, Admin mode elevation button, interactive Test Box, and in-memory recent conversion history.
+- Fixed Windows 11 Notepad (`RichEditD2DPT`) cross-process crash by removing unmarshalled `>= WM_USER` pointer messages (`EM_GETTEXTEX`/`EM_GETTEXTLENGTHEX`), normalizing CRLF offsets in-process, bypassing background UIA polling on native `Edit`/`RichEdit*`, and switching `HKL` on focused tab threads (`caret.rs`, `app.rs`).
+- Redesigned original ThaiFlip two-column Dashboard (`settings_window.rs`) with live status badge, OS layout detection display, Admin elevation button, excluded apps manager, interactive Live Sandbox, conversion counter, and in-memory activity feed.
