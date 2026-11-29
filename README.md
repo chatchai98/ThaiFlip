@@ -1,4 +1,4 @@
-# ⌨️ ThaiFlip v0.2.0
+# ⌨️ ThaiFlip v0.2.1
 
 <p align="center">
   <img src="./assets/thaiflip.png" width="128" height="128" alt="ThaiFlip icon">
@@ -79,7 +79,7 @@
 
 ## 📥 ดาวน์โหลด
 
-[ดาวน์โหลด ThaiFlip v0.2.0 สำหรับ Windows x64](https://github.com/chatchai98/ThaiFlip/releases/download/v0.2.0/ThaiFlip-v0.2.0-windows-x64.zip) แล้วแตก ZIP ทั้งโฟลเดอร์ก่อนเปิด `ThaiFlip.exe` (สามารถก๊อปเฉพาะไฟล์ `ThaiFlip.exe` ไปใช้งานแบบพกพาได้เช่นกัน)
+[ดาวน์โหลด ThaiFlip v0.2.1 สำหรับ Windows x64](https://github.com/chatchai98/ThaiFlip/releases/download/v0.2.1/ThaiFlip-v0.2.1-windows-x64.zip) แล้วแตก ZIP ทั้งโฟลเดอร์ก่อนเปิด `ThaiFlip.exe` (สามารถก๊อปเฉพาะไฟล์ `ThaiFlip.exe` ไปใช้งานแบบพกพาได้เช่นกัน)
 
 [ซอร์สโค้ดบน GitHub](https://github.com/chatchai98/ThaiFlip) · [Release ทั้งหมด](https://github.com/chatchai98/ThaiFlip/releases)
 
