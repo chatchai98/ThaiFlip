@@ -6,6 +6,7 @@ mod caret;
 mod convert;
 #[cfg(windows)]
 mod detector;
+mod dict;
 #[cfg(windows)]
 mod exclusions;
 #[cfg(windows)]

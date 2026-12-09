@@ -107,3 +107,17 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+## PyThaiNLP Thai Wordlist (`words_th.txt`, CC0-1.0)
+
+`assets/dict/th_words.txt` incorporates Thai vocabulary from the PyThaiNLP project (`https://github.com/PyThaiNLP/pythainlp`, `pythainlp/corpus/words_th.txt`), dedicated to the public domain under Creative Commons Zero v1.0 Universal (CC0 1.0).
+
+## SCOWL / English Speller Database (`en_US` 2026.02.25)
+
+`assets/dict/en_words.txt` incorporates English vocabulary derived from SCOWL (`https://wordlist.aspell.net`, `https://github.com/en-wl/wordlist`).
+
+Copyright 2000-2026 by Kevin Atkinson
+
+Permission to use, copy, modify, distribute, and sell any part of SCOWLv2, or word lists created from it, is hereby granted without fee, provided that the above copyright notice appears in all copies and that both the above copyright notice and this notice appear in supporting documentation. Kevin Atkinson makes no representations about the suitability of this database for any purpose. It is provided "as is" without express or implied warranty.
+
+Primary Public Domain sources used by SCOWL include 12dicts and ENABLE2K (Alan Beale).

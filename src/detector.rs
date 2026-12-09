@@ -1,314 +1,13 @@
-use crate::convert::{
-    is_pre_vowel, is_tone, is_upper_lower_vowel, is_valid_thai_orthography, LayoutTable, Target,
-};
-use std::{
-    collections::HashSet,
-    sync::OnceLock,
+use crate::{
+    convert::{
+        is_pre_vowel, is_tone, is_upper_lower_vowel, is_valid_thai_orthography, LayoutTable, Target,
+    },
+    dict,
 };
 use windows::{
     core::{w, PCWSTR},
     Win32::{Globalization::*, System::Com::*},
 };
-
-const TH_WORDS_RAW: &str = "
-แล้ว สวัสดี ครับ ค่ะ คะ จ้า จ้ะ นะ นะครับ นะคะ ขอบคุณ ขอโทษ ใช่ ไม่ ได้ เป็น มี ที่ และ ของ การ ให้ ไป มา
-เรา คุณ ผม ฉัน เขา เธอ มัน พวกเรา พวกเขา ตัวเอง ใน กับ จะ นี้ นั้น โน้น นี่ นั่น โน่น ทุก คน อัน ตัว ชิ้น
-ทำ งาน ทำงาน วันนี้ พรุ่งนี้ เมื่อวาน มะรืน เช้า สาย เที่ยง บ่าย เย็น ค่ำ คืน ดึก ตอนนี้ เดี๋ยว เดี๋ยวนี้ เมื่อกี้
-รัก ชอบ มาก น้อย ดี เก่ง สวย หล่อ น่ารัก อยาก เรียน รู้ เรื่อง ภาษา ไทย อังกฤษ จีน ญี่ปุ่น เกาหลี
-อะไร ทำไม อย่างไร ยังไง เท่าไหร่ แค่ไหน เมื่อไหร่ อยู่ ไหน ที่ไหน หรือ เพราะ แต่ ถ้า หาก ก็ ยัง ต้อง ควร อาจ คง
-อีก ด้วย กัน เหมือน ต่าง เลย จริง จริงๆ แน่นอน อาจจะ บางที คอมพิวเตอร์ โทรศัพท์ มือถือ หน้าจอ แป้นพิมพ์ คีย์บอร์ด
-ทดสอบ ลอง พิมพ์ ผิด ถูก แก้ แก้ไข เปลี่ยน สลับ อัตโนมัติ โปรแกรม ระบบ หน้าต่าง ตั้งค่า คีย์ลัด ปุ่ม ประโยค ข้อความ
-คำ ตัวอักษร เว้นวรรค บรรทัด เปิด ปิด เริ่ม หยุด พัก ใช้ ใช้งาน บันทึก ลบ เพิ่ม ค้นหา เลือก ตกลง ยกเลิก ยืนยัน
-ส่ง รับ อ่าน เขียน ฟัง พูด ดู เห็น มอง หา เจอ พบ รอ สักครู่ แป๊บ แป๊บนึง ช่วย กรุณา โปรด แจ้ง เตือน
-กิน ทาน ดื่ม ข้าว น้ำ กาแฟ ชา นม ขนม ผลไม้ หิว อิ่ม อร่อย นอน ตื่น พักผ่อน อาบน้ำ แต่งตัว ออก เดิน วิ่ง ขับรถ
-บ้าน ห้อง ที่ทำงาน บริษัท โรงเรียน มหาวิทยาลัย ร้าน ตลาด ห้าง โรงพยาบาล ธนาคาร สนามบิน โรงแรม
-ซื้อ ขาย สั่ง สั่งซื้อ สินค้า ของใช้ ราคา บาท สตางค์ แพง ถูก ลดราคา โปรโมชั่น ฟรี จ่าย ชำระ โอน เงิน สด บัญชี
-ใบเสร็จ บิล ภาษี ลูกค้า ผู้ใช้ บริการ ติดต่อ สอบถาม ข้อมูล รายละเอียด เอกสาร ไฟล์ โฟลเดอร์ รูป รูปภาพ วิดีโอ เสียง
-เพลง หนัง เกม ข่าว บทความ ลิงก์ เว็บ เว็บไซต์ อีเมล รหัส รหัสผ่าน เข้าสู่ระบบ ออกจากระบบ สมัคร ลงทะเบียน
-อัปเดต ดาวน์โหลด อัปโหลด ติดตั้ง ถอนการติดตั้ง ปัญหา บั๊ก ข้อผิดพลาด สำเร็จ ล้มเหลว พร้อม เสร็จ เรียบร้อย
-พ่อ แม่ พี่ น้อง เพื่อน แฟน ลูก หลาน ลุง ป้า น้า อา ปู่ ย่า ตา ยาย ครู อาจารย์ หมอ พยาบาล ตำรวจ
-วัน จันทร์ อังคาร พุธ พฤหัส พฤหัสบดี ศุกร์ เสาร์ อาทิตย์ เดือน มกราคม กุมภาพันธ์ มีนาคม เมษายน พฤษภาคม
-มิถุนายน กรกฎาคม สิงหาคม กันยายน ตุลาคม พฤศจิกายน ธันวาคม ปี ชั่วโมง นาที วินาที
-หนึ่ง สอง สาม สี่ ห้า หก เจ็ด แปด เก้า สิบ ร้อย พัน หมื่น แสน ล้าน ศูนย์ ครึ่ง ทั้งหมด บาง ส่วน หลาย
-บน ล่าง ซ้าย ขวา หน้า หลัง กลาง ข้าง นอก ใน ใกล้ ไกล สูง ต่ำ ใหญ่ เล็ก กว้าง แคบ ยาว สั้น หนา บาง
-หนัก เบา เร็ว ช้า ใหม่ เก่า ร้อน เย็น อุ่น แห้ง เปียก สะอาด สกปรก สว่าง มืด ดัง เบา ยาก ง่าย สบาย เหนื่อย
-ง่วง เหงา เศร้า ดีใจ เสียใจ โกรธ กลัว ตกใจ ห่วง คิด คิดถึง เข้าใจ จำ ลืม เชื่อ หวัง ฝัน ตั้งใจ พยายาม
-บอก เล่า ถาม ตอบ เรียก เชิญ ชวน แนะนำ อธิบาย สรุป ตรวจ ตรวจสอบ ทบทวน เปรียบเทียบ จัดการ ดูแล
-เดินทาง เที่ยว ท่องเที่ยว กรุงเทพ เชียงใหม่ ภูเก็ต พัทยา หัวหิน ขอนแก่น โคราช หาดใหญ่
-กางเกง เสื้อ รองเท้า กระเป๋า หมวก แว่น นาฬิกา โต๊ะ เก้าอี้ เตียง ประตู หน้าต่าง ไฟ พัดลม แอร์ ตู้เย็น
-รถ รถยนต์ มอเตอร์ไซค์ รถไฟ รถไฟฟ้า เครื่องบิน เรือ ถนน ซอย แยก สะพาน ป้าย ที่จอดรถ
-ประชุม นัด นัดหมาย งานเลี้ยง วันเกิด ของขวัญ ยินดี โชคดี สู้ สู้ๆ เดินหน้า ต่อ ต่อไป ก่อน ทีหลัง
-ทำ นา รก หน อก อด สด กด ลด มด นก ยก ตก ขา มา หา พา ลา ยา อา กา ทา ชา สี ผี ตี ที ปู หู งู ชู ถู
-ใจ ใบ ใส ใย ไว ไอ ขอ คอ พอ หอ จอ กอ ตอ บอ ซอ งอ คง ลง จง วง ชง ถุง ลุง มุง
-";
-
-const EN_WORDS_RAW: &str = "
-a an the and or but if so as at by do go he in is it me my no of on to up us we am be
-all any are ask bad big box boy buy can car cat cow cry cup cut day did dog dry ear eat end eye far few
-fly for fun get got guy had has hat her him his hit hot how job key kid law lay led let lie lot low mad
-Man map may men met mix mom mud net new nod nor not now nut odd off old one our out own pay pen per pet
-pie pig pin pit pop pot Pro put ran raw red rid row run sad sat saw say sea see set she shy sin sit six
-sky son sun tax tea ten the tie tip top toy try two use van via war was way web wet who why win won yes
-yet you zoo
-able about above accept access account across act action active actual add address admin advance after again
-against age agent agree ahead air alarm album allow almost alone along already also alter always among amount
-analysis ancient anger angle animal answer anyone anything anywhere apart appeal appear apple apply approach
-area argue arm around LAlt RAlt arrive art article artist aside ask aspect assert assign assist assume attack
-attempt attend attention attitude attract audio author auto available average avoid awake award aware away
-baby back background bad balance ball band bank bar base basic basis basket batch battle beach bean bear beat
-beautiful became because become bed before began begin behavior behind being belief believe bell belong below
-bench bend benefit beside best better between beyond big bill bind bird birth bit black blade blame blank
-blind block blood blow blue board boat body boil bold bomb bond bone book boom boost boot border born borrow
-boss both bother bottle bottom bound bowl brain branch brand bread break breath brick bridge brief bright
-bring broad broken brother brown brush budget build building bullet bunch burden burn burst bus busy button
-buyer cabin cable cake calculate call calm camera camp campaign campus cancel cancer candidate capable capacity
-capital captain capture car carbon card care career careful cargo carpet carry case cash cast catch category
-cause cell center central century certain chain chair challenge chamber champion chance change channel chapter
-character charge charity chart chase cheap check cheek cheese chef chemical chest chicken chief child choice
-choose church cigarette circle citizen city civil claim class classic classroom clean clear client climate
-climb clock close closed closer cloth clothes cloud club clue coach coal coast coat code coffee coin cold
-collapse collar collect collection college color column combination combine come comfort command comment
-commercial commission commit common communicate community company compare compete complain complete complex
-component compose computer concept concern concert conclude concrete condition conduct conference confidence
-confirm conflict confuse connect connection conscious consensus consequence consider consist constant
-construct contact contain content contest context continue contract contrast contribute control convert cook
-cookie cool copy core corner correct cost could count counter country county couple course court cousin cover
-crack craft crash crazy cream create creation creative creature credit crew crime crisis criteria critic
-critical crop cross crowd crucial cry cultural culture cup curious current cursor custom customer cut cycle
-daily damage dance danger dangerous dare dark data database date daughter dawn dead deal dealer dear death
-debate debt decade decide decision deck declare decline decorate decrease deep deeply deer defeat defend
-defendant defense deficit define definitely definition degree delay deliver delivery demand democracy
-demonstrate deny department depend dependent Depending deploy deposit depression depth derive describe
-description desert deserve design designer desire desk desperate despite destroy destruction detail detailed
-detect developer device devote dialog die diet differ difference different differently difficult difficulty
-dig digital dimension dining dinner direct direction directly director dirt dirty disable disagree disappear
-disaster discipline discourse discover discovery discrimination discuss discussion disease dish disk dismiss
-disorder display dispute distance distant distinct distinction distinguish distribute distribution district
-diverse diversity divide division dna document doctor does dollar domestic dominant dominate donate double
-doubt down downtown draft drag drama dramatic dramatically draw drawing dream dress drink drive driver drop
-drug dry due during dust duty each eager early earn earth ease easily east eastern easy eat economic economics
-economist economy edge edit edition editor educate education educational effect effective effectively
-efficiency efficient effort egg eight either elderly elect election electric electricity electronic element
-eliminate elite else elsewhere email embrace emerge emergency emission emotion emotional emphasis emphasize
-employ employee employer employment empty enable encounter encourage end enemy energy enforcement engage
-engine engineer engineering english enhance enjoy enormous enough ensure enter enterprise entertainment entire
-entirely entrance entry environment environmental episode equal equally equipment era error escape especially
-essay essential essentially establish establishment estate estimate etc ethics ethnic european evaluate
-evaluation even evening event eventually ever every everybody everyday everyone everything everywhere evidence
-evolution evolve exact exactly examination examine example exceed excellent except exception exchange exciting
-exclude excuse execute exercise exhibit exhibition exist existence existing expand expansion expect expectation
-expense expensive experience experiment expert explain explanation explode explore explosion export expose
-exposure express expression extend extension extensive extent external extra extraordinary extreme extremely
-face facility fact factor factory fail failure fair fairly faith fall false familiar family famous fan fancy
-fantastic far farm farmer fashion fast fat fate father fault favor favorite fear feature federal fee feed
-feel feeling fellow female fence few fiber fiction field fifteen fifth fifty fight fighter fighting figure
-file fill film final finally finance financial find finding fine finger finish fire firm first fish fishing
-fit fitness five fix flag flame flat flavor flee flesh flight float floor flow flower fly focus folk follow
-following food foot football force foreign forest forever forget form formal formation former formula forth
-fortune forward found foundation founder four fourth frame framework free freedom freeze french frequency
-frequent frequently fresh friend friendly friendship from front fruit frustration fuel full fully fun function
-fund fundamental funding funeral funny furniture furthermore future gain galaxy gallery game gang gap garage
-garden garlic gas gate gather gay gaze gear gender gene general generally generate generation genetic gentleman
-gently german gesture ghost giant gift gifted girl girlfriend give given glad glance glass global glove goal
-god gold golden golf good government governor grab grade gradually graduate grain grand grandfather grandmother
-grant grass grave gray great greatest green grocery ground group grow growing growth guarantee guard guess
-guest guide guideline guilty gun guy habit hair half hall hand handful handle hang happen happy hard hardly
-hat hate have head headline headquarters health healthy hear hearing heart heat heaven heavily heavy heel
-height hello help helpful hence her here heritage hero hey hide high highlight highly highway hill him himself
-hip hire his historian historic historical history hit hold hole holiday holy home homeless honest honey honor
-hook hope horizon horror horse hospital host hot hotel hour house household housing how however huge human
-humor hundred hungry hunter hunting hurt husband hypothesis ice idea ideal identification identify identity ie
-ignore ill illegal illness illustrate image imagination imagine immediate immediately immigrant immigration
-impact implement implication imply importance important impose impossible impress impression impressive
-improve improvement incentive incident include including income incorporate increase increased increasing
-increasingly incredible indeed independence independent index indian indicate indication individual industrial
-industry infant infection inflation influence inform information ingredient initial initially initiative injury
-inner innocent input inquiry inside insight insist inspire install instance instead institution institutional
-instruction instructor instrument insurance intellectual intelligence intend intense intensity intention
-interaction interest interested interesting internal international internet interpret interpretation
-intervention interview into introduce introduction invasion invest investigate investigation investigator
-investment investor invite involve involved involvement iraqi irish iron islamic island israeli issue italian
-item its itself jacket jail japanese jet jew jewish job join joint joke journal journalist journey joy judge
-judgment juice jump junior jury just justice justify keep key kick kid kill killer killing kind king kiss
-kitchen knee knife knock know knowledge lab label labor laboratory lack lady lake land landscape language lap
-large largely last late later latin latter laugh launch law lawn lawsuit lawyer lay layer lead leader
-leadership leading leaf league lean learn learning least leather leave lebanese left leg legal legend
-legislation legitimate lemon length less lesson let letter level liberal library license lie life lifestyle
-lifetime lift light like likely limit limitation limited line link lip list listen literally literary
-literature little live living load loan local locate location lock long look loose lose loss lost lot lots
-loud love lovely lover low lower luck lucky lunch lung machine mad magazine magic mail main mainly maintain
-maintenance major majority make maker makeup male mall manage management manager manner manufacturer
-manufacturing many map margin mark market marketing marriage married marry mask mass massive master match
-material math matter may maybe mayor meal mean meaning meanwhile measure measurement meat mechanism media
-medical medication medicine medium meet meeting member membership memory mental mention menu mere merely mess
-message metal meter method mexican middle might military milk million mind mine minister ministry minor
-minority minute miracle mirror miss missile mission mistake mix mixture mm mode model moderate modern modest
-mom moment money monitor monkey month mood moon moral more moreover morning mortgage most mostly mother motion
-motivation motor mount mountain mouse mouth move movement movie mr mrs ms multiple murder muscle museum music
-musical musician muslim must mutual my myself mystery myth naked name narrative narrow nation national native
-natural naturally nature near nearby nearly neat necessarily necessary neck need negative negotiate
-negotiation neighbor neighborhood neither nerve nervous net network never nevertheless new newly news
-newspaper next nice night nine nobody nod noise nomination none nonetheless nor normal normally north northern
-nose not note nothing notice notion novel now nowhere nuclear number numerous nurse nut object objective
-obligation observation observe observer obtain obvious obviously occasion occasionally occupation occupy occur
-ocean odd odds of off offense offensive offer office officer official often oh oil ok okay old olympic on once
-one ongoing onion online only onto open opening operate operating operation operator opinion opponent
-opportunity oppose opposite opposition option or orange order ordinary organic organization organize
-orientation origin original originally other others otherwise ought our ourselves out outcome outdoor outer
-outfit outlet output outside oven over overall overcome overlook owe own owner pace pack package page pain
-painful paint painter painting pair pale palestinian palm pan panel pant paper parent park parking part
-participant participate participation particular particularly partly partner partnership party pass passage
-passenger passion past patch path patient pattern pause pay payment pc peace peak peer penalty pending people
-pepper per perceive percentage perception perfect perfectly perform performance perhaps period permanent
-permission permit person personal personality personally personnel perspective persuade pet phase phenomenon
-philosophy phone photo photograph photographer phrase physical physically physician piano pick picture pie
-piece pile pilot pine pink pipe pitch place plan plane planet planning plant plastic plate platform play
-player please pleasure plenty plot plus pm pocket poem poet poetry point pole police policy political
-politically politician politics poll pollution pool poor pop popular population porch port portion portrait
-portray pose position positive possess possibility possible possibly post pot potato potential potentially
-pound pour poverty powder power powerful practical practice pray prayer precisely predict prefer preference
-pregnancy pregnant preparation prepare prescription presence present presentation preserve president
-presidential press pressure pretend pretty prevent previous previously price pride priest primarily primary
-prime principal principle print prior priority prison prisoner privacy private probably problem procedure
-proceed process produce producer product production profession professional professor profile profit program
-progress project prominent promise promote prompt proof proper properly property proportion proposal propose
-proposed prosecutor prospect protect protection protein protest proud prove provide provider province
-provision psychological psychologist psychology public publicly publication publish publisher pull pulse pump
-punch punishment purchase pure purpose pursue push put qualify quality quarter quarterback question quick
-quickly quiet quietly quit quite quote race racial radical radio rail rain raise range rank rapid rapidly rare
-rarely rate rather rating ratio raw reach react reaction read reader reading ready real reality realize really
-reason reasonable recall receive recent recently recipe recognition recognize recommend recommendation record
-recording recover recovery recruit red reduce reduction refer reference reflect reflection reform refugee
-regard regarding regardless regime region regional register regular regularly regulate regulation reinforce
-reject relate relation relationship relative relatively relax release relevant relief religion religious
-remain remaining remark remember remind remote remove repeat repeatedly replace reply report reporter
-represent representation representative republic republican request require requirement research researcher
-resemble reservation resident resist resistance resolution resolve resort resource respect respond respondent
-response responsibility responsible rest restaurant restore restriction result retain retire retirement return
-reveal revenue review revolution rhythm rice rich rid ride rifle right ring rise risk river road rock role
-roll romantic roof room root rope rose rough roughly round route routine row rub rule run running rural rush
-russian rust sacred sad safe safety sake salad salary sale sales salt same sample sanction sand satellite
-satisfaction satisfy sauce save saving say scale scan scared scenario schedule scheme scholar scholarship
-school science scientific scientist scope score scream screen script sea search season seat second secret
-secretary section sector secular secure security see seed seek seem segment seize seldom select selection self
-sell senate senator send senior sense sensitive sentence separate sequence series serious seriously servant
-serve service session set setting settle settlement seven several severe sex sexual shade shadow shake shall
-shape share sharp she sheet shelf shell shelter shift shine ship shirt shit shock shoe shoot shooting shop
-shopping shore short shortly shot should shoulder shout show shower shrug shut sick side sigh sight sign
-signal significance significant significantly silence silent silver similar similarly simple simply sin since
-sing singer single sink sir sister sit site situation six size ski skill skin sky slave sleep slice slide
-slight slightly slip slow slowly small smart smell smile smoke smooth snap snow soいわゆる soccer social society
-soft software soil solar soldier solid solution solve some somebody somehow someone something sometimes
-somewhat somewhere son song soon sophisticated sorry sort soul sound soup source south southern soviet space
-spanish speak speaker special specialist species specific specifically speech speed spend spending spin spirit
-spiritual split spokesman sport spot spread spring square squeeze stability stable staff stage stair stake
-stand standard star stare start state statement station statistics status stay steady steal steel step stick
-still stir stock stomach stone stop storage store storm story straight strange stranger strategic strategy
-stream street strength strengthen stress stretch strike string strip stroke strong strongly structure struggle
-student studio study stuff stupid style subject submit subsequent substance substantial succeed success
-successful successfully such sudden suddenly sue suffer sufficient sugar suggest suggestion suicide suit
-summer summit sun super supply support supporter suppose supposed supreme sure surely surface surgery surprise
-surprised surprising surprisingly surround survey survival survive survivor suspect sustain swear sweep sweet
-swim swing switch symbol symptom system table tablespoon tactic tail take tale talent talk tall tank tap tape
-target task taste tax taxpayer tea teach teacher teaching team tear teaspoon technical technique technology
-teen teenager telephone telescope television tell temperature temporary ten tend tendency tennis tension tent
-term terms terrible territory terror terrorism terrorist test testify testimony testing text than thank thanks
-that the theater their them theme themselves then theory therapy there therefore these they thick thin thing
-think thinking third thirty this those though thought thousand threat threaten three throat through throughout
-throw thus ticket tie tight time tiny tip tire tired tissue title to tobacco today toe together tomato
-tomorrow tone tongue tonight too tool tooth top topic toss total totally touch tough tour tourist tournament
-toward towards tower town toy trace track trade tradition traditional traffic tragedy trail train training
-transfer transform transformation transition translate transportation travel treat treatment treaty tree
-tremendous trend trial tribe trick trip troop trouble truck true truly trust truth try tube tunnel turn tv
-twelve twenty twice twin two type typical typically ugly ultimate ultimately unable uncle under undergo
-understand understanding unfortunately uniform union unique unit united universal universe university unknown
-unless unlike unlikely until unusual up upon upper urban urge us use used useful user usual usually utility
-vacation valley valuable value variable variation variety various vast vegetable vehicle venture version
-versus very vessel veteran via victim victory video view viewer village violate violation violence violent
-virtually virtue virus visible vision visit visitor visual vital voice volume volunteer vote voter vs
-vulnerable wage wait wake walk wall wander want war warm warn warning wash waste watch water wave way we weak
-wealth wealthy weapon wear weather wedding week weekend weekly weigh weight welcome welfare well west western
-wet what whatever wheel when whenever where whereas whether which while whisper white who whole whom whose why
-wide widely widespread wife wild will willing win wind window windows wine wing winner winter wipe wire wisdom
-wise wish with within without witness woman wonder wonderful wood wooden word work worker working works
-workshop world worried worry worth would wound wrap write writer writing wrong yard yeah year yell yellow yes
-yesterday yet yield you young your yours yourself youth zone
-api app apps arg args async await backend bool branch bug build byte bytes cache callback cargo char chat
-chrome cli click clipboard clone cloud cmd code commit compile config console const container context copy
-cpu crate css ctrl curl cursor custom debug default delete deploy dev dict diff dir discord docker dom
-download dto edge elem enum env err error esc event exe exec export ext false fetch figma file files filter
-fn folder font form format frontend func function git github gitlab golang gpu graphql gui hash header height
-href html http https icon idx image img impl import index info init inline input insert int interface io ipad
-iphone iter java javascript join jpg json jwt key keycode keys kotlin kubernetes label lan layout left len
-let lib line linux lint list llvm localhost lock log login logout loop mac macos main malloc map markdown
-master max mem memory merge meta method min mkdir ml modal module mouse move msg mut mysql npm null num
-number nvim obj object offset ok ollama open opt option orm os output overlay pack package pad page param
-params parse parser pass password paste patch path pdf perf permission pg php pixel pkg platform plugin png
-pnpm pointer poll pop port postgres post powershell prefix prev print printf priv proc process prod profile
- promise prop props proto proxy pub pull push python query queue quit ram rand range raw react read readonly
-reboot rect redis ref regex register release reload remote remove render repo req request res reset resize
-resp response restart result ret return rev rgb right rom root route router row rpc run runtime rust safari
-save scale schema scope script sdk search sec secret section sed select self send serde server session set
-setup sh sha shell shift shortcut show sig sign signin signup size slack sleep slice socket sort source span
-split sql sqlite src ssh ssl stack stage start stat state static status std stderr stdin stdout step stop str
-stream string struct style sub submit sudo svg swift sync sys tab table tag tail target task tcp team teams
- telegram temp template term terminal test tests text textarea ThaiFlip theme thread threads tick time timeout
-timer title tmp todo token toml tool toolbar tooltip top trace trait trans transform tree trigger trim true
-ts tsx tuple type types typescript ubuntu ui uint u8 u16 u32 u64 usize undo union unix unload unlock Unsafe
-unzip update upgrade upload uri url usb user users utf8 util utils uuid ux val valid validate value values
-var vec vector ver verify version video view vim virtual Vite vlan vm void vpn vscode vue wait warn warning
-wasm watch web webkit webpack websocket width win window windows wire word worker workflow write ws xml yaml
-yarn yml zip zoom
-ais dtac scb kbank ktb bbl ttb gsb shopee lazada tiktok grab bolt line insta ig fb yt dm otp pin qr atm ems
-cod vat kpi roi ceo cto cfo coo hr pr qa qc apk ipa iso rom mod fps rpg mmo afk gg ez wp lol lmao omg idk
-imo tbh btw fyi asap diy faq vip mini max plus ultra wifi sim esim gps led oled ssd hdd nvme ddr psu ups nas
-bios uefi docx xlsx pptx
-";
-
-struct Vocab {
-    th_words: HashSet<&'static str>,
-    th_prefixes: HashSet<String>,
-    en_words: HashSet<&'static str>,
-    en_prefixes: HashSet<String>,
-}
-
-static VOCAB: OnceLock<Vocab> = OnceLock::new();
-
-fn vocab() -> &'static Vocab {
-    VOCAB.get_or_init(|| {
-        let mut th_words = HashSet::new();
-        let mut th_prefixes = HashSet::new();
-        for w in TH_WORDS_RAW.split_whitespace() {
-            th_words.insert(w);
-            let mut acc = String::new();
-            for c in w.chars() {
-                acc.push(c);
-                th_prefixes.insert(acc.clone());
-            }
-        }
-        let mut en_words = HashSet::new();
-        let mut en_prefixes = HashSet::new();
-        for w in EN_WORDS_RAW.split_whitespace() {
-            let leaked: &'static str = if w.chars().all(|c| c.is_ascii_lowercase()) {
-                w
-            } else {
-                Box::leak(w.to_ascii_lowercase().into_boxed_str())
-            };
-            en_words.insert(leaked);
-            let mut acc = String::new();
-            for c in leaked.chars() {
-                acc.push(c);
-                en_prefixes.insert(acc.clone());
-            }
-        }
-        Vocab {
-            th_words,
-            th_prefixes,
-            en_words,
-            en_prefixes,
-        }
-    })
-}
 
 fn lexical(word: &str, language: Target) -> Option<&str> {
     let word = word.trim();
@@ -333,8 +32,7 @@ pub fn is_known_english_fast(word: &str) -> bool {
         return false;
     }
     let lower = word.to_ascii_lowercase();
-    let v = vocab();
-    if v.en_words.contains(lower.as_str()) {
+    if dict::contains_english_lower(&lower) {
         return true;
     }
     if let Some(stem) = lower
@@ -346,27 +44,35 @@ pub fn is_known_english_fast(word: &str) -> bool {
         .or_else(|| lower.strip_suffix("'d"))
         .or_else(|| lower.strip_suffix("'m"))
     {
-        if !stem.is_empty() && v.en_words.contains(stem) {
+        if !stem.is_empty() && dict::contains_english_lower(stem) {
             return true;
         }
     }
-    for suffix in ["ing", "ers", "ies", "ied", "ed", "er", "es", "ly", "s"] {
+    for suffix in ["ing", "ers", "ies", "ied", "est", "ed", "er", "es", "ly", "s"] {
         if let Some(stem) = lower.strip_suffix(suffix) {
             if stem.len() >= 3 {
-                if v.en_words.contains(stem) {
+                if dict::contains_english_lower(stem) {
                     return true;
                 }
-                if matches!(suffix, "ing" | "ed" | "er") {
-                    let with_e = format!("{stem}e");
-                    if v.en_words.contains(with_e.as_str()) {
-                        return true;
+                if matches!(suffix, "ing" | "ed" | "er" | "est") {
+                    let bytes = stem.as_bytes();
+                    if bytes.len() >= 4 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
+                        if dict::contains_english_lower(&stem[..stem.len() - 1]) {
+                            return true;
+                        }
                     }
                 }
                 if matches!(suffix, "ies" | "ied") {
                     let with_y = format!("{stem}y");
-                    if v.en_words.contains(with_y.as_str()) {
+                    if dict::contains_english_lower(&with_y) {
                         return true;
                     }
+                }
+            }
+            if stem.len() >= 2 && matches!(suffix, "ing" | "ed" | "er" | "est") {
+                let with_e = format!("{stem}e");
+                if dict::contains_english_lower(&with_e) {
+                    return true;
                 }
             }
         }
@@ -379,26 +85,23 @@ pub fn is_known_thai_compound(word: &str) -> bool {
     if word.is_empty() {
         return false;
     }
-    let v = vocab();
-    if v.th_words.contains(word) {
+    let mut encoded = [0u8; 96];
+    let Some(n) = dict::encode_thai(word, &mut encoded) else {
+        return false;
+    };
+    if dict::contains_thai_encoded(&encoded[..n]) {
         return true;
     }
-    let chars: Vec<char> = word.chars().collect();
-    let n = chars.len();
-    if n > 96 {
-        return false;
-    }
-    let mut dp = vec![false; n + 1];
+    let mut dp = [false; 97];
     dp[0] = true;
     for i in 0..n {
         if !dp[i] {
             continue;
         }
-        let mut slice = String::new();
-        for j in i..n.min(i + 18) {
-            slice.push(chars[j]);
-            if v.th_words.contains(slice.as_str()) {
-                dp[j + 1] = true;
+        let max_end = n.min(i + 18);
+        for end in (i + 2)..=max_end {
+            if dict::contains_thai_encoded(&encoded[i..end]) {
+                dp[end] = true;
             }
         }
     }
@@ -406,18 +109,19 @@ pub fn is_known_thai_compound(word: &str) -> bool {
 }
 
 fn is_known_thai_prefix(word: &str) -> bool {
-    let v = vocab();
-    if v.th_prefixes.contains(word) || is_known_thai_compound(word) {
+    let mut encoded = [0u8; 96];
+    let Some(n) = dict::encode_thai(word, &mut encoded) else {
+        return false;
+    };
+    if dict::has_thai_prefix_encoded(&encoded[..n]) || is_known_thai_compound(word) {
         return true;
     }
     // Check if word starts with a known Thai word followed by a valid Thai prefix
-    let chars: Vec<char> = word.chars().collect();
-    let mut head = String::new();
-    for i in 0..chars.len().saturating_sub(1).min(16) {
-        head.push(chars[i]);
-        if head.chars().count() >= 2 && v.th_words.contains(head.as_str()) {
-            let tail: String = chars[i + 1..].iter().collect();
-            if v.th_prefixes.contains(&tail) || is_known_thai_compound(&tail) {
+    let max_head = n.saturating_sub(1).min(16);
+    for split in 2..=max_head {
+        if dict::contains_thai_encoded(&encoded[..split]) {
+            let tail = &encoded[split..n];
+            if dict::has_thai_prefix_encoded(tail) {
                 return true;
             }
         }
@@ -430,11 +134,11 @@ fn is_known_english_prefix(word: &str) -> bool {
         return false;
     }
     let lower = word.to_ascii_lowercase();
-    vocab().en_prefixes.contains(&lower) || is_known_english_fast(&lower)
+    dict::has_english_prefix_lower(&lower) || is_known_english_fast(&lower)
 }
 
 fn has_thai_syllable_nucleus(th: &str) -> bool {
-    if vocab().th_words.contains(th) {
+    if dict::contains_thai(th) {
         return true;
     }
     th.chars().any(|c| {
@@ -646,6 +350,109 @@ pub fn detect_live_multi<'a>(
         }
     }
     best.map(|(r, t, l, _)| (r, t, l))
+}
+
+fn detect_attached_suffix<'t, 'l>(
+    text: &'t str,
+    layouts: &'l [LayoutTable],
+    live: bool,
+) -> Option<(&'t str, String, Target, &'l LayoutTable)> {
+    let core = text.trim_end_matches(' ');
+    let min_suffix = if live { 4 } else { 3 };
+    let boundaries: Vec<usize> = core.char_indices().map(|(i, _)| i).collect();
+    let total_chars = boundaries.len();
+    if total_chars < 2 + min_suffix {
+        return None;
+    }
+
+    let all_thai = core.chars().all(|c| ('\u{0e00}'..='\u{0e7f}').contains(&c));
+    if all_thai {
+        if if live {
+            is_known_thai_prefix(core)
+        } else {
+            is_known_thai_compound(core)
+        } {
+            return None;
+        }
+        // Try longest valid Thai prefix first so we never slice inside a real Thai word.
+        for split_idx in (2..=total_chars - min_suffix).rev() {
+            let byte_pos = boundaries[split_idx];
+            let prefix = &core[..byte_pos];
+            if !is_known_thai_compound(prefix) {
+                continue;
+            }
+            let suffix_full = &text[byte_pos..];
+            let candidate = if live {
+                detect_live_multi(suffix_full, layouts)
+            } else {
+                detect_boundary_multi(suffix_full, layouts)
+            };
+            if let Some((repl, Target::English, matched)) = candidate {
+                return Some((suffix_full, repl, Target::English, matched));
+            }
+        }
+        return None;
+    }
+
+    if looks_like_code_or_url(core) || is_known_english_prefix(core) {
+        return None;
+    }
+    if core.chars().any(|c| ('\u{0e00}'..='\u{0e7f}').contains(&c)) {
+        return None;
+    }
+
+    for split_idx in (2..=total_chars - min_suffix).rev() {
+        let byte_pos = boundaries[split_idx];
+        let prefix = &core[..byte_pos];
+        if !prefix.bytes().all(|b| b.is_ascii_alphabetic()) || !is_known_english_fast(prefix) {
+            continue;
+        }
+        let suffix_full = &text[byte_pos..];
+        let mut best: Option<(String, &'l LayoutTable, i32)> = None;
+        for (idx, layout) in layouts.iter().enumerate() {
+            let hit = if live {
+                detect_live_for_layout(suffix_full, layout)
+            } else {
+                detect_boundary_for_layout(suffix_full, layout)
+            };
+            // Require high-confidence known Thai word (score >= 100) for attached EN+TH split
+            if let Some((repl, Target::Thai, base_score)) = hit {
+                if base_score >= 100 {
+                    let score = base_score + if idx == 0 { 10 } else { 0 };
+                    if best.as_ref().is_none_or(|b| score > b.2) {
+                        best = Some((repl, layout, score));
+                    }
+                }
+            }
+        }
+        if let Some((repl, matched, _)) = best {
+            return Some((suffix_full, repl, Target::Thai, matched));
+        }
+    }
+    None
+}
+
+/// Detects either a full mistyped word or an unspaced wrong-layout suffix attached to a valid word
+/// (e.g. "ส่งดรสำ" -> suffix "ดรสำ" => "file", "hello8iy[" -> suffix "8iy[" => "ครับ").
+pub fn detect_boundary_suffix_multi<'t, 'l>(
+    text: &'t str,
+    layouts: &'l [LayoutTable],
+) -> Option<(&'t str, String, Target, &'l LayoutTable)> {
+    if let Some((repl, tgt, layout)) = detect_boundary_multi(text, layouts) {
+        return Some((text, repl, tgt, layout));
+    }
+    detect_attached_suffix(text, layouts, false)
+}
+
+/// Live mid-typing equivalent of `detect_boundary_suffix_multi`.
+pub fn detect_live_suffix_multi<'t, 'l>(
+    word: &'t str,
+    layouts: &'l [LayoutTable],
+) -> Option<(&'t str, String, Target, &'l LayoutTable)> {
+    if let Some((repl, tgt, layout)) = detect_live_multi(word, layouts) {
+        return Some((word, repl, tgt, layout));
+    }
+    detect_attached_suffix(word, layouts, true)
 }
 
 pub fn manual_english_phrase<'a>(
@@ -1093,5 +900,168 @@ mod tests {
 
         let (m2, mt2, ml2) = convert_manual_smart("ียเเว", &[ked], true).unwrap();
         assert_eq!((m2.as_str(), mt2, ml2.name), ("hello", Target::English, "ปัตตะโชติ (Pattachote)"));
+    }
+
+    #[test]
+    fn expanded_embedded_dictionary_detects_rich_thai_and_english_without_collisions() {
+        let ked = LayoutTable::kedmanee();
+
+        // Rich Thai words beyond the original 500-word list (converted to wrong EN keys -> must detect Thai)
+        for thai in [
+            "กะเพรา",
+            "ก๋วยเตี๋ยว",
+            "เดลิเวอรี่",
+            "พร้อมเพย์",
+            "ประสิทธิภาพ",
+            "เทคโนโลยี",
+            "ธรรมชาติ",
+            "จักรยาน",
+            "ความรับผิดชอบ",
+            "สวัสดีตอนเช้า",
+        ] {
+            let (wrong_en, tgt) = ked.convert(thai).expect("convert TH->EN");
+            assert_eq!(tgt, Target::English);
+            assert_eq!(
+                detect_live_fast(&wrong_en),
+                Some((thai.into(), Target::Thai)),
+                "live TH failed for {thai} (keys: {wrong_en})"
+            );
+            let with_space = format!("{wrong_en} ");
+            assert_eq!(
+                detect_boundary_fast(&with_space),
+                Some((format!("{thai} "), Target::Thai)),
+                "boundary TH failed for {thai} (keys: {wrong_en})"
+            );
+        }
+
+        // Rich English words & inflections (converted to wrong TH keys -> must detect English)
+        for eng in [
+            "algorithm",
+            "architecture",
+            "keyboard",
+            "strawberry",
+            "dictionary",
+            "bluetooth",
+            "chocolate",
+            "pineapple",
+            "cancelled",
+            "colour",
+            "chatting",
+            "hello",
+            "world",
+            "windows",
+            "computer",
+            "software",
+            "program",
+            "function",
+            "message",
+            "project",
+            "system",
+            "network",
+            "server",
+            "client",
+            "browser",
+            "update",
+            "download",
+            "upload",
+            "install",
+            "default",
+            "account",
+            "profile",
+            "search",
+            "create",
+            "delete",
+            "change",
+            "return",
+            "import",
+            "export",
+            "string",
+            "number",
+            "object",
+            "button",
+            "screen",
+            "mobile",
+            "market",
+            "office",
+            "friend",
+            "family",
+            "school",
+            "people",
+            "before",
+            "should",
+            "always",
+            "really",
+            "please",
+            "thanks",
+            "sorry",
+            "google",
+            "github",
+            "python",
+            "docker",
+            "chrome",
+            "discord",
+            "youtube",
+        ] {
+            let (wrong_th, tgt) = ked.convert(eng).expect("convert EN->TH");
+            assert_eq!(tgt, Target::Thai);
+            assert_eq!(
+                detect_live_fast(&wrong_th),
+                Some((eng.into(), Target::English)),
+                "live EN failed for {eng} (keys: {wrong_th})"
+            );
+            let with_space = format!("{wrong_th} ");
+            assert_eq!(
+                detect_boundary_fast(&with_space),
+                Some((format!("{eng} "), Target::English)),
+                "boundary EN failed for {eng} (keys: {wrong_th})"
+            );
+        }
+    }
+
+    #[test]
+    fn unspaced_attached_thai_and_english_preserves_prefix_word() {
+        let layouts = [LayoutTable::kedmanee()];
+
+        // Valid Thai + mistyped English without Space: only suffix is converted!
+        let (span1, repl1, tgt1, _) = detect_live_suffix_multi("ส่งะำหะ", &layouts).unwrap();
+        assert_eq!((span1, repl1.as_str(), tgt1), ("ะำหะ", "test", Target::English));
+
+        let (span1b, repl1b, tgt1b, _) = detect_boundary_suffix_multi("ส่งดรสำ ", &layouts).unwrap();
+        assert_eq!((span1b, repl1b.as_str(), tgt1b), ("ดรสำ ", "file ", Target::English));
+
+        let (span2, repl2, tgt2, _) = detect_live_suffix_multi("สวัสดี้ำสสน", &layouts).unwrap();
+        assert_eq!((span2, repl2.as_str(), tgt2), ("้ำสสน", "hello", Target::English));
+
+        let (span3, repl3, tgt3, _) = detect_boundary_suffix_multi("ไปไำิ ", &layouts).unwrap();
+        assert_eq!((span3, repl3.as_str(), tgt3), ("ไำิ ", "web ", Target::English));
+
+        // Valid English + mistyped Thai without Space: only suffix is converted!
+        let (span4, repl4, tgt4, _) = detect_live_suffix_multi("hello8iy[", &layouts).unwrap();
+        assert_eq!((span4, repl4.as_str(), tgt4), ("8iy[", "ครับ", Target::Thai));
+
+        let (span5, repl5, tgt5, _) = detect_live_suffix_multi("testmflv[", &layouts).unwrap();
+        assert_eq!((span5, repl5.as_str(), tgt5), ("mflv[", "ทดสอบ", Target::Thai));
+
+        // Valid compounds / camelCase / pure Thai sentences must NEVER false-split!
+        for safe in [
+            "สวัสดีครับ",
+            "ความรับผิดชอบ",
+            "helloworld",
+            "filename",
+            "thaiflip",
+            "chatchai",
+            "myvariable",
+            "https://google.com",
+        ] {
+            assert!(
+                detect_live_suffix_multi(safe, &layouts).is_none(),
+                "live suffix false trigger: {safe}"
+            );
+            let spaced = format!("{safe} ");
+            assert!(
+                detect_boundary_suffix_multi(&spaced, &layouts).is_none(),
+                "boundary suffix false trigger: {safe}"
+            );
+        }
     }
 }

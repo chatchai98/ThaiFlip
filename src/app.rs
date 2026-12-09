@@ -3,7 +3,7 @@ use crate::convert::{
 };
 use crate::{
     caret::ReadMode,
-    detector::{convert_manual_smart, Detector},
+    detector::{convert_manual_smart, detect_boundary_suffix_multi, Detector},
     exclusions::{process_name, Exclusions},
     input::{translate_vk, AutoAction, AutoKind},
     overlay::{Hint, Overlay},
@@ -1340,10 +1340,23 @@ unsafe fn handle_action(
             .and_then(|s| s.lock().ok())
             .and_then(|state| state.keys.manual_candidate(request.focus));
 
-        if let Some((buf_text, backspaces)) = buf_candidate {
-            if let Some((replacement, target, matched_table)) =
+        if let Some((buf_text, full_backspaces)) = buf_candidate {
+            let suffix_hit = detect_boundary_suffix_multi(&buf_text, &cand_layouts)
+                .filter(|(span, _, _, _)| span.len() < buf_text.len())
+                .map(|(span, repl, tgt, tbl)| {
+                    (
+                        span.to_owned(),
+                        span.chars().count(),
+                        repl,
+                        tgt,
+                        tbl.clone(),
+                    )
+                });
+            let resolved = suffix_hit.or_else(|| {
                 convert_manual_smart(&buf_text, &cand_layouts, true)
-            {
+                    .map(|(repl, tgt, tbl)| (buf_text.clone(), full_backspaces, repl, tgt, tbl))
+            });
+            if let Some((orig_span, backspaces, replacement, target, matched_table)) = resolved {
                 let before_hkl = original_layout;
                 let inputs = build_backspace_and_unicode(backspaces, &replacement);
                 if EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
@@ -1367,7 +1380,7 @@ unsafe fn handle_action(
                     if let Some(slot) = LAST_FAST_UNDO.get() {
                         if let Ok(mut g) = slot.lock() {
                             *g = Some(FastUndo {
-                                before: buf_text.clone(),
+                                before: orig_span.clone(),
                                 after: replacement.clone(),
                                 before_hkl: before_hkl.0 as isize,
                                 foreground: request.foreground,
@@ -1379,7 +1392,7 @@ unsafe fn handle_action(
                             });
                         }
                     }
-                    push_history("คีย์ลัด", &buf_text, &replacement);
+                    push_history("คีย์ลัด", &orig_span, &replacement);
                     return Ok(true);
                 }
             }

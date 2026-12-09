@@ -1,7 +1,12 @@
 use crate::{
     convert::{map_char, LayoutTable, Target, ThaiLayout},
-    detector::{detect_boundary_multi, detect_live_multi},
+    detector::{detect_boundary_suffix_multi, detect_live_suffix_multi},
 };
+
+#[inline]
+fn is_thai_char(c: char) -> bool {
+    ('\u{0e00}'..='\u{0e7f}').contains(&c)
+}
 
 pub const SHIFT: u8 = 1;
 pub const CTRL: u8 = 2;
@@ -701,12 +706,13 @@ impl KeyEngine {
                     && !self.buffer.is_suppressed(&self.buffer.word)
                 {
                     let candidates = self.candidate_layouts(active_hkl);
-                    if let Some((replacement, target, matched)) =
-                        detect_boundary_multi(&self.buffer.word, &candidates)
+                    if let Some((matched_span, replacement, target, matched)) =
+                        detect_boundary_suffix_multi(&self.buffer.word, &candidates)
                     {
                         let matched = matched.clone();
-                        let backspaces = self.buffer.word.chars().count();
-                        let original = std::mem::take(&mut self.buffer.word);
+                        let backspaces = matched_span.chars().count();
+                        let original = matched_span.to_owned();
+                        self.buffer.word.clear();
                         self.buffer.completed = None;
                         if target == Target::Thai && matched.hkl != 0 {
                             self.last_thai_hkl = matched.hkl;
@@ -738,12 +744,14 @@ impl KeyEngine {
                 {
                     let with_space = format!("{} ", self.buffer.word);
                     let candidates = self.candidate_layouts(active_hkl);
-                    if let Some((replacement, target, matched)) =
-                        detect_boundary_multi(&with_space, &candidates)
+                    if let Some((matched_span, replacement, target, matched)) =
+                        detect_boundary_suffix_multi(&with_space, &candidates)
                     {
                         let matched = matched.clone();
-                        let backspaces = self.buffer.word.chars().count();
-                        let original = std::mem::take(&mut self.buffer.word);
+                        let span_core = matched_span.trim_end_matches(' ');
+                        let backspaces = span_core.chars().count();
+                        let original = span_core.to_owned();
+                        self.buffer.word.clear();
                         let trimmed = replacement.trim_end_matches(' ').to_owned();
                         self.buffer.completed = (!trimmed.is_empty()).then_some(trimmed);
                         if target == Target::Thai && matched.hkl != 0 {
@@ -800,6 +808,26 @@ impl KeyEngine {
                             self.buffer.clear();
                             return result;
                         }
+                        // Clean script boundary: if the user switched between Thai and English
+                        // without pressing Space (e.g. "ส่งfile" or "ส่งmflv["), start a new token
+                        // so the previous word in the other script is never merged or corrupted.
+                        if !self.buffer.word.is_empty() {
+                            let buf_has_thai = self.buffer.word.chars().any(is_thai_char);
+                            let buf_has_latin = self
+                                .buffer
+                                .word
+                                .chars()
+                                .any(|c| c.is_ascii_alphabetic());
+                            let switched_th_to_en = buf_has_thai
+                                && (ch.is_ascii_alphabetic()
+                                    || (active_layout == Some(Target::English)
+                                        && !is_thai_char(ch)));
+                            let switched_en_to_th = buf_has_latin && is_thai_char(ch);
+                            if switched_th_to_en || switched_en_to_th {
+                                self.buffer.word.clear();
+                                self.buffer.suppressed.clear();
+                            }
+                        }
                         let prior_chars = self.buffer.word.chars().count();
                         if prior_chars < 512 {
                             self.buffer.word.push(ch);
@@ -812,11 +840,12 @@ impl KeyEngine {
                             && !self.buffer.is_suppressed(&self.buffer.word)
                         {
                             let candidates = self.candidate_layouts(active_hkl);
-                            if let Some((replacement, target, matched)) =
-                                detect_live_multi(&self.buffer.word, &candidates)
+                            if let Some((matched_span, replacement, target, matched)) =
+                                detect_live_suffix_multi(&self.buffer.word, &candidates)
                             {
                                 let matched = matched.clone();
-                                let original = self.buffer.word.clone();
+                                let backspaces = matched_span.chars().count().saturating_sub(1);
+                                let original = matched_span.to_owned();
                                 self.buffer.word = replacement.clone();
                                 if target == Target::Thai && matched.hkl != 0 {
                                     self.last_thai_hkl = matched.hkl;
@@ -830,7 +859,7 @@ impl KeyEngine {
                                     kind: AutoKind::Live,
                                     original,
                                     replacement,
-                                    backspaces: prior_chars,
+                                    backspaces,
                                     target,
                                     target_hkl,
                                     layout_name,
@@ -1248,5 +1277,67 @@ mod tests {
         tap(&mut e, 164, 0, 1);
         e.event(164, true, 30, 1, true);
         assert!(!e.event(164, false, 500, 1, true).trigger);
+    }
+
+    #[test]
+    fn unspaced_thai_english_mixing_never_clobbers_previous_word() {
+        let mut e = KeyEngine::new(Shortcut::Double(164));
+        e.set_auto_modes(true, true);
+        let mut ked = LayoutTable::kedmanee();
+        ked.hkl = 0x1001;
+        e.set_os_layouts(vec![ked]);
+
+        // Case 1: Type "ส่ง" in Thai, switch to EN without Space, type mistyped "mflv[" ("ทดสอบ")
+        // -> must reset token at 'm' and ONLY backspace 4 chars ("mflv"), leaving "ส่ง" intact!
+        let mut t = 0u64;
+        for ch in ['ส', '่', 'ง'] {
+            let d = e.event_full(65, true, t, 1, true, true, Some(ch), Some(Target::Thai), 0x1001);
+            assert!(d.auto_action.is_none());
+            e.event_full(65, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+            t += 20;
+        }
+        assert_eq!(e.buffer.word, "ส่ง");
+        for (vk, ch) in [(77, 'm'), (70, 'f'), (76, 'l'), (86, 'v')] {
+            let d = e.event_full(vk, true, t, 1, true, true, Some(ch), Some(Target::English), 0x0409);
+            assert!(d.auto_action.is_none());
+            e.event_full(vk, false, t + 5, 1, true, true, None, Some(Target::English), 0x0409);
+            t += 20;
+        }
+        assert_eq!(e.buffer.word, "mflv");
+        let last = e.event_full(219, true, t, 1, true, true, Some('['), Some(Target::English), 0x0409);
+        let act = last.auto_action.expect("should convert only mflv[");
+        assert_eq!(act.original, "mflv[");
+        assert_eq!(act.replacement, "ทดสอบ");
+        assert_eq!(act.backspaces, 4); // "ส่ง" untouched!
+
+        // Case 2: Type "ส่ง" in Thai, forget to switch to EN (no Space), type "ะำหะ" ("test")
+        // -> live suffix isolation converts ONLY "ะำหะ" -> "test" with 3 backspaces!
+        e.interrupt();
+        for ch in ['ส', '่', 'ง', 'ะ', 'ำ', 'ห'] {
+            let d = e.event_full(65, true, t, 1, true, true, Some(ch), Some(Target::Thai), 0x1001);
+            assert!(d.auto_action.is_none(), "unexpected trigger at {ch}");
+            e.event_full(65, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+            t += 20;
+        }
+        let finish = e.event_full(84, true, t, 1, true, true, Some('ะ'), Some(Target::Thai), 0x1001);
+        let act2 = finish.auto_action.expect("should isolate and convert ะำหะ -> test");
+        assert_eq!(act2.original, "ะำหะ");
+        assert_eq!(act2.replacement, "test");
+        assert_eq!(act2.backspaces, 3); // ONLY "ะำห" deleted; "ส่ง" untouched!
+
+        // Case 3: Type "ส่ง" in Thai, forget to switch to EN (no Space), type "ดรสำ" ("file") + Space
+        // -> boundary suffix isolation converts ONLY "ดรสำ" -> "file " with 4 backspaces!
+        e.interrupt();
+        for ch in ['ส', '่', 'ง', 'ด', 'ร', 'ส', 'ำ'] {
+            let d = e.event_full(65, true, t, 1, true, true, Some(ch), Some(Target::Thai), 0x1001);
+            assert!(d.auto_action.is_none(), "unexpected trigger at {ch}");
+            e.event_full(65, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+            t += 20;
+        }
+        let space = e.event_full(32, true, t, 1, true, true, Some(' '), Some(Target::Thai), 0x1001);
+        let act3 = space.auto_action.expect("should isolate and convert ดรสำ -> file on Space");
+        assert_eq!(act3.original, "ดรสำ");
+        assert_eq!(act3.replacement, "file ");
+        assert_eq!(act3.backspaces, 4); // ONLY "ดรสำ" deleted; "ส่ง" untouched!
     }
 }
