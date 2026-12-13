@@ -1,4 +1,4 @@
-# ⌨️ ThaiFlip v0.3.0
+# ⌨️ ThaiFlip v0.3.1
 
 <p align="center">
   <img src="./assets/thaiflip.png" width="128" height="128" alt="ThaiFlip icon">
@@ -85,7 +85,7 @@
 
 ## 📥 ดาวน์โหลด
 
-[ดาวน์โหลด ThaiFlip v0.3.0 สำหรับ Windows x64](https://github.com/chatchai98/ThaiFlip/releases/download/v0.3.0/ThaiFlip-v0.3.0-windows-x64.zip) แล้วแตก ZIP ทั้งโฟลเดอร์ก่อนเปิด `ThaiFlip.exe` (สามารถก๊อปเฉพาะไฟล์ `ThaiFlip.exe` ไปใช้งานแบบพกพาได้เช่นกัน)
+[ดาวน์โหลด ThaiFlip v0.3.1 สำหรับ Windows x64](https://github.com/chatchai98/ThaiFlip/releases/download/v0.3.1/ThaiFlip-v0.3.1-windows-x64.zip) แล้วแตก ZIP ทั้งโฟลเดอร์ก่อนเปิด `ThaiFlip.exe` (สามารถก๊อปเฉพาะไฟล์ `ThaiFlip.exe` ไปใช้งานแบบพกพาได้เช่นกัน)
 
 [ซอร์สโค้ดบน GitHub](https://github.com/chatchai98/ThaiFlip) · [Release ทั้งหมด](https://github.com/chatchai98/ThaiFlip/releases)
 
@@ -100,7 +100,7 @@ cargo build --release --locked
 cargo test --locked
 ```
 
-ไฟล์ที่ได้จะอยู่ที่ `target/release/thaiflip.exe` (ทดสอบผ่าน 68 รายการ รวมการทดสอบคลังคำศัพท์ ตัดคำไทย–อังกฤษติดกัน และ RichEdit ข้ามโปรเซส; ข้าม interactive desktop 1 รายการ)
+ไฟล์ที่ได้จะอยู่ที่ `target/release/thaiflip.exe` (ทดสอบผ่าน 70 รายการ รวมการทดสอบคลังคำศัพท์ ตัดคำไทย–อังกฤษติดกัน กันแปลงคำอังกฤษที่มี `-`/`/`/`=`/`:` ลบอักขระไทยแบบ grapheme ในเทอร์มินัล และ RichEdit ข้ามโปรเซส; ข้าม interactive desktop 1 รายการ)
 
 ---
 
