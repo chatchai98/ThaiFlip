@@ -149,15 +149,6 @@ fn has_thai_syllable_nucleus(th: &str) -> bool {
     })
 }
 
-fn has_explicit_thai_vowel_or_tone(th: &str) -> bool {
-    th.chars().any(|c| {
-        is_pre_vowel(c)
-            || is_upper_lower_vowel(c)
-            || is_tone(c)
-            || matches!(c, 'ะ' | 'า' | 'ำ' | '็' | '์')
-    })
-}
-
 fn looks_like_code_or_url(raw: &str) -> bool {
     let raw = raw.trim();
     if raw.contains("://")
@@ -175,6 +166,20 @@ fn looks_like_code_or_url(raw: &str) -> bool {
         && raw[1..].chars().all(|c| c.is_ascii_alphanumeric())
     {
         return true;
+    }
+    // Guard kebab-case, slash paths, key=value, and English words with trailing delimiters
+    // (e.g. "application-", "content-type", "path/to", "color=red", "host:8080").
+    if raw.contains(['-', '/', '=', ':']) {
+        let stripped = raw.trim_end_matches(['-', '/', '=', ':', ';', ',', '.', '!', '?']);
+        if stripped.len() >= 2 && stripped != raw && is_known_english_fast(stripped) {
+            return true;
+        }
+        if raw
+            .split(['-', '/', '=', ':'])
+            .any(|seg| seg.len() >= 3 && is_known_english_fast(seg))
+        {
+            return true;
+        }
     }
     if let Some((_, ext)) = raw.rsplit_once('.') {
         let ext_lower = ext.to_ascii_lowercase();
@@ -234,7 +239,7 @@ pub fn detect_boundary_for_layout(
             if looks_like_code_or_url(core) || is_known_english_fast(core) {
                 return None;
             }
-            let stripped_punct = core.trim_end_matches([';', ',', '.', '\'']);
+            let stripped_punct = core.trim_end_matches([';', ',', '.', '\'', '-', '/', '=', ':', '!', '?']);
             if !stripped_punct.is_empty()
                 && stripped_punct != core
                 && is_known_english_fast(stripped_punct)
@@ -246,15 +251,11 @@ pub fn detect_boundary_for_layout(
                 return None;
             }
             let non_alpha = has_layout_non_alpha_key(core, layout);
-            let known_th = is_known_thai_compound(converted);
-            if known_th {
+            if is_known_thai_compound(converted) {
                 if !non_alpha && has_ascii_vowel(core) && core.chars().count() <= 3 {
                     return None;
                 }
                 return Some((preserve_edges(text, &converted_full), Target::Thai, 100));
-            }
-            if converted.chars().count() >= 4 && (non_alpha || !has_ascii_vowel(core)) {
-                return Some((preserve_edges(text, &converted_full), Target::Thai, 50));
             }
             None
         }
@@ -294,7 +295,7 @@ pub fn detect_live_for_layout(word: &str, layout: &LayoutTable) -> Option<(Strin
             if !non_alpha && is_known_english_prefix(word) {
                 return None;
             }
-            let stripped_punct = word.trim_end_matches([';', ',', '.', '\'']);
+            let stripped_punct = word.trim_end_matches([';', ',', '.', '\'', '-', '/', '=', ':', '!', '?']);
             if !stripped_punct.is_empty()
                 && stripped_punct != word
                 && is_known_english_fast(stripped_punct)
@@ -309,11 +310,13 @@ pub fn detect_live_for_layout(word: &str, layout: &LayoutTable) -> Option<(Strin
             if is_known_thai_compound(&converted) {
                 return Some((converted, Target::Thai, 100));
             }
+            // Mid-typing early switch ONLY when the converted text is a real prefix of a known
+            // Thai word (e.g. "l;ylf" -> "สวัสด" prefix of "สวัสดี"), never blind gibberish.
             if converted.chars().count() >= 5
-                && has_explicit_thai_vowel_or_tone(&converted)
                 && (non_alpha || !has_ascii_vowel(word))
+                && dict::has_thai_prefix(&converted)
             {
-                return Some((converted, Target::Thai, 50));
+                return Some((converted, Target::Thai, 60));
             }
             None
         }
@@ -1061,6 +1064,83 @@ mod tests {
             assert!(
                 detect_boundary_suffix_multi(&spaced, &layouts).is_none(),
                 "boundary suffix false trigger: {safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn hyphenated_and_delimited_english_never_turns_into_thai_gibberish() {
+        let layouts = [LayoutTable::kedmanee()];
+
+        // Regression: "application-" used to convert into "ฟยยสรแฟะรนืข" via blind score-50 heuristic
+        for safe in [
+            "application-",
+            "application-json",
+            "application/json",
+            "content-type",
+            "font-size",
+            "data-",
+            "code-",
+            "file-",
+            "font-",
+            "color=",
+            "color=red",
+            "path/to",
+            "api/v1",
+            "key=value",
+            "host:8080",
+            "user-123",
+            "item-2",
+            "my-app",
+            "go-",
+            "application123",
+            "hello!",
+            "test?",
+        ] {
+            assert_eq!(detect_live_fast(safe), None, "live false trigger: {safe}");
+            assert!(
+                detect_live_suffix_multi(safe, &layouts).is_none(),
+                "live suffix false trigger: {safe}"
+            );
+            let spaced = format!("{safe} ");
+            assert_eq!(
+                detect_boundary_fast(&spaced),
+                None,
+                "boundary false trigger: {safe}"
+            );
+            assert!(
+                detect_boundary_suffix_multi(&spaced, &layouts).is_none(),
+                "boundary suffix false trigger: {safe}"
+            );
+        }
+
+        // Real Thai words using '-', '/', '=', ':' on Kedmanee must still convert cleanly!
+        // (Note: leading '/' + pure ASCII like "/kd" or "/o" is intentionally reserved for slash commands.)
+        for (wrong_en, expected_th, check_live) in [
+            ("g-hk", "เข้า", true),
+            ("-v'", "ของ", false),
+            ("-v[86I", "ขอบคุณ", true),
+            ("g-upo", "เขียน", true),
+            ("=j;p", "ช่วย", true),
+            ("=v[", "ชอบ", false),
+            ("g=hk", "เช้า", true),
+            (":nhv", "ซื้อ", true),
+            ("8;k,/yo", "ความฝัน", true),
+            ("dkca", "กาแฟ", true),
+            ("i5wa", "รถไฟ", true),
+        ] {
+            if check_live {
+                assert_eq!(
+                    detect_live_fast(wrong_en),
+                    Some((expected_th.into(), Target::Thai)),
+                    "live TH broken for {expected_th} ({wrong_en})"
+                );
+            }
+            let spaced = format!("{wrong_en} ");
+            assert_eq!(
+                detect_boundary_fast(&spaced),
+                Some((format!("{expected_th} "), Target::Thai)),
+                "boundary TH broken for {expected_th} ({wrong_en})"
             );
         }
     }

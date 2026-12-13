@@ -185,7 +185,6 @@ pub fn contains_thai(word: &str) -> bool {
     TH_DICT.contains_bytes(&buf[..len])
 }
 
-#[cfg(test)]
 pub fn has_thai_prefix(prefix: &str) -> bool {
     let mut buf = [0u8; MAX_WORD_LEN];
     let Some(len) = encode_thai(prefix, &mut buf) else {

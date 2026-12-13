@@ -5,7 +5,9 @@ use crate::{
     caret::ReadMode,
     detector::{convert_manual_smart, detect_boundary_suffix_multi, Detector},
     exclusions::{process_name, Exclusions},
-    input::{translate_vk, AutoAction, AutoKind},
+    input::{
+        grapheme_backspace_count, grapheme_deletion_plan, translate_vk, AutoAction, AutoKind,
+    },
     overlay::{Hint, Overlay},
     preferences::{Preferences, Runtime},
     settings_window,
@@ -820,6 +822,35 @@ unsafe fn send(inputs: &[INPUT]) -> bool {
     SendInput(inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
 }
 
+fn is_grapheme_backspace_process(name: &str) -> bool {
+    matches!(
+        name,
+        "windowsterminal.exe"
+            | "wt.exe"
+            | "conhost.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "wezterm-gui.exe"
+            | "alacritty.exe"
+            | "mintty.exe"
+            | "tabby.exe"
+            | "hyper.exe"
+            | "kitty.exe"
+            | "rio.exe"
+            | "ghostty.exe"
+            | "warp.exe"
+            | "conemu64.exe"
+            | "conemu.exe"
+            | "cmder.exe"
+            | "fluentterminal.app.exe"
+    )
+}
+
+unsafe fn uses_grapheme_backspace(foreground: HWND) -> bool {
+    process_name(foreground).is_some_and(|name| is_grapheme_backspace_process(&name))
+}
+
 fn build_backspace_and_unicode(backspaces: usize, replacement: &str) -> Vec<INPUT> {
     let mut inputs = Vec::with_capacity((backspaces + replacement.len()) * 2);
     for _ in 0..backspaces {
@@ -1123,7 +1154,11 @@ unsafe fn handle_action(
                         && prev_fast.foreground == request.foreground
                         && prev_fast.focus == request.focus
                     {
-                        let bs = prev_fast.after.chars().count();
+                        let bs = if uses_grapheme_backspace(foreground) {
+                            grapheme_backspace_count(&prev_fast.after)
+                        } else {
+                            prev_fast.after.chars().count()
+                        };
                         let inputs = build_backspace_and_unicode(bs, &prev_fast.before);
                         if send(&inputs) {
                             let orig_hkl = HKL(prev_fast.before_hkl as *mut _);
@@ -1340,7 +1375,7 @@ unsafe fn handle_action(
             .and_then(|s| s.lock().ok())
             .and_then(|state| state.keys.manual_candidate(request.focus));
 
-        if let Some((buf_text, full_backspaces)) = buf_candidate {
+        if let Some((buf_text, full_backspaces, preceded_by_space)) = buf_candidate {
             let suffix_hit = detect_boundary_suffix_multi(&buf_text, &cand_layouts)
                 .filter(|(span, _, _, _)| span.len() < buf_text.len())
                 .map(|(span, repl, tgt, tbl)| {
@@ -1358,7 +1393,19 @@ unsafe fn handle_action(
             });
             if let Some((orig_span, backspaces, replacement, target, matched_table)) = resolved {
                 let before_hkl = original_layout;
-                let inputs = build_backspace_and_unicode(backspaces, &replacement);
+                let (effective_bs, effective_text) = if uses_grapheme_backspace(foreground) {
+                    let (gbs, gprefix) =
+                        grapheme_deletion_plan(&buf_text, &orig_span, preceded_by_space);
+                    let text = if gprefix.is_empty() {
+                        replacement.clone()
+                    } else {
+                        format!("{gprefix}{replacement}")
+                    };
+                    (gbs, text)
+                } else {
+                    (backspaces, replacement.clone())
+                };
+                let inputs = build_backspace_and_unicode(effective_bs, &effective_text);
                 if EDIT_EPOCH.load(Ordering::Relaxed) == request.epoch
                     && GetForegroundWindow() == foreground
                     && input_focus(foreground) == request.focus
@@ -1796,8 +1843,17 @@ pub fn run() {
                         epoch,
                     }) => {
                         let fg_hwnd = HWND(foreground as *mut _);
-                        let inputs =
-                            build_backspace_and_unicode(action.backspaces, &action.replacement);
+                        let (bs, text_to_type) = if uses_grapheme_backspace(fg_hwnd) {
+                            let text = if action.grapheme_prefix.is_empty() {
+                                action.replacement.clone()
+                            } else {
+                                format!("{}{}", action.grapheme_prefix, action.replacement)
+                            };
+                            (action.grapheme_backspaces, text)
+                        } else {
+                            (action.backspaces, action.replacement.clone())
+                        };
+                        let inputs = build_backspace_and_unicode(bs, &text_to_type);
                         if send(&inputs) {
                             if let Some(layout) =
                                 target_layout_preferred(action.target, action.target_hkl)

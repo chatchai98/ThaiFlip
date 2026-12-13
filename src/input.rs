@@ -8,6 +8,64 @@ fn is_thai_char(c: char) -> bool {
     ('\u{0e00}'..='\u{0e7f}').contains(&c)
 }
 
+/// Returns true if `c` attaches to the preceding base character in a UAX #29
+/// Extended Grapheme Cluster (Thai `Extend` combining marks + `U+0E33` SARA AM `SpacingMark`).
+#[inline]
+pub fn is_thai_grapheme_attach(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0E31}' | '\u{0E33}' | '\u{0E34}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+    )
+}
+
+/// Counts UAX #29 grapheme clusters for Thai/ASCII text (used by terminals/TUIs
+/// where one `VK_BACK` deletes an entire base + combining-mark cluster).
+pub fn grapheme_backspace_count(text: &str) -> usize {
+    let mut count = 0;
+    for (idx, ch) in text.chars().enumerate() {
+        if idx == 0 || !is_thai_grapheme_attach(ch) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn trailing_grapheme_cluster(text: &str) -> &str {
+    let mut last_start = 0;
+    for (byte_idx, ch) in text.char_indices() {
+        if !is_thai_grapheme_attach(ch) {
+            last_start = byte_idx;
+        }
+    }
+    &text[last_start..]
+}
+
+/// Computes `(grapheme_backspaces, prefix_to_reemit)` for grapheme-cluster-deleting
+/// terminals/TUIs when deleting `on_screen_span` at the end of `full_on_screen`.
+pub fn grapheme_deletion_plan(
+    full_on_screen: &str,
+    on_screen_span: &str,
+    preceded_by_space: bool,
+) -> (usize, String) {
+    let bs = grapheme_backspace_count(on_screen_span);
+    let starts_attach = on_screen_span
+        .chars()
+        .next()
+        .is_some_and(is_thai_grapheme_attach);
+    if !starts_attach {
+        return (bs, String::new());
+    }
+    let prefix_len = full_on_screen.len().saturating_sub(on_screen_span.len());
+    if prefix_len > 0 {
+        let before = &full_on_screen[..prefix_len];
+        return (bs, trailing_grapheme_cluster(before).to_owned());
+    }
+    if preceded_by_space {
+        return (bs, " ".to_owned());
+    }
+    (bs, String::new())
+}
+
 pub const SHIFT: u8 = 1;
 pub const CTRL: u8 = 2;
 pub const ALT: u8 = 4;
@@ -69,6 +127,8 @@ pub struct AutoAction {
     pub original: String,
     pub replacement: String,
     pub backspaces: usize,
+    pub grapheme_backspaces: usize,
+    pub grapheme_prefix: String,
     pub target: Target,
     pub target_hkl: isize,
     pub layout_name: &'static str,
@@ -279,6 +339,7 @@ pub struct Decision {
 pub struct TypingBuffer {
     pub word: String,
     pub completed: Option<String>,
+    pub preceded_by_space: bool,
     pub window: isize,
     pub suppressed: String,
     pub learned_ignores: std::collections::HashSet<String>,
@@ -289,6 +350,7 @@ impl TypingBuffer {
     pub fn clear(&mut self) {
         self.word.clear();
         self.completed = None;
+        self.preceded_by_space = false;
         self.suppressed.clear();
         self.pending_target = None;
     }
@@ -462,6 +524,7 @@ impl KeyEngine {
         if replacement.ends_with(' ') {
             self.buffer.word.clear();
             self.buffer.completed = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            self.buffer.preceded_by_space = true;
         } else {
             self.buffer.word = trimmed.to_owned();
             self.buffer.completed = None;
@@ -482,17 +545,17 @@ impl KeyEngine {
         self.buffer.learned_ignores.clear();
     }
 
-    pub fn manual_candidate(&self, window: isize) -> Option<(String, usize)> {
+    pub fn manual_candidate(&self, window: isize) -> Option<(String, usize, bool)> {
         if self.buffer.window != window {
             return None;
         }
         if !self.buffer.word.is_empty() {
             let count = self.buffer.word.chars().count();
-            Some((self.buffer.word.clone(), count))
+            Some((self.buffer.word.clone(), count, self.buffer.preceded_by_space))
         } else if let Some(prev) = &self.buffer.completed {
             let with_space = format!("{prev} ");
             let count = with_space.chars().count();
-            Some((with_space, count))
+            Some((with_space, count, false))
         } else {
             None
         }
@@ -699,6 +762,7 @@ impl KeyEngine {
                     }
                 } else if let Some(prev) = self.buffer.completed.take() {
                     self.buffer.word = prev;
+                    self.buffer.preceded_by_space = false;
                 }
             } else if key == 13 && mods == 0 {
                 if self.auto_space
@@ -711,9 +775,15 @@ impl KeyEngine {
                     {
                         let matched = matched.clone();
                         let backspaces = matched_span.chars().count();
+                        let (grapheme_backspaces, grapheme_prefix) = grapheme_deletion_plan(
+                            &self.buffer.word,
+                            matched_span,
+                            self.buffer.preceded_by_space,
+                        );
                         let original = matched_span.to_owned();
                         self.buffer.word.clear();
                         self.buffer.completed = None;
+                        self.buffer.preceded_by_space = false;
                         if target == Target::Thai && matched.hkl != 0 {
                             self.last_thai_hkl = matched.hkl;
                         }
@@ -727,6 +797,8 @@ impl KeyEngine {
                             original,
                             replacement,
                             backspaces,
+                            grapheme_backspaces,
+                            grapheme_prefix,
                             target,
                             target_hkl,
                             layout_name,
@@ -750,10 +822,16 @@ impl KeyEngine {
                         let matched = matched.clone();
                         let span_core = matched_span.trim_end_matches(' ');
                         let backspaces = span_core.chars().count();
+                        let (grapheme_backspaces, grapheme_prefix) = grapheme_deletion_plan(
+                            &self.buffer.word,
+                            span_core,
+                            self.buffer.preceded_by_space,
+                        );
                         let original = span_core.to_owned();
                         self.buffer.word.clear();
                         let trimmed = replacement.trim_end_matches(' ').to_owned();
                         self.buffer.completed = (!trimmed.is_empty()).then_some(trimmed);
+                        self.buffer.preceded_by_space = true;
                         if target == Target::Thai && matched.hkl != 0 {
                             self.last_thai_hkl = matched.hkl;
                         }
@@ -767,6 +845,8 @@ impl KeyEngine {
                             original,
                             replacement,
                             backspaces,
+                            grapheme_backspaces,
+                            grapheme_prefix,
                             target,
                             target_hkl,
                             layout_name,
@@ -780,6 +860,7 @@ impl KeyEngine {
                 } else {
                     self.buffer.completed = None;
                 }
+                self.buffer.preceded_by_space = true;
             } else if modifier(key) == 0 && mods & (CTRL | ALT | WIN) == 0 {
                 if let Some(mut ch) = typed_char {
                     if !ch.is_control() {
@@ -826,6 +907,7 @@ impl KeyEngine {
                             if switched_th_to_en || switched_en_to_th {
                                 self.buffer.word.clear();
                                 self.buffer.suppressed.clear();
+                                self.buffer.preceded_by_space = false;
                             }
                         }
                         let prior_chars = self.buffer.word.chars().count();
@@ -845,6 +927,17 @@ impl KeyEngine {
                             {
                                 let matched = matched.clone();
                                 let backspaces = matched_span.chars().count().saturating_sub(1);
+                                let last_len = ch.len_utf8();
+                                let full_on_screen =
+                                    &self.buffer.word[..self.buffer.word.len().saturating_sub(last_len)];
+                                let span_on_screen =
+                                    &matched_span[..matched_span.len().saturating_sub(last_len)];
+                                let (grapheme_backspaces, grapheme_prefix) =
+                                    grapheme_deletion_plan(
+                                        full_on_screen,
+                                        span_on_screen,
+                                        self.buffer.preceded_by_space,
+                                    );
                                 let original = matched_span.to_owned();
                                 self.buffer.word = replacement.clone();
                                 if target == Target::Thai && matched.hkl != 0 {
@@ -860,6 +953,8 @@ impl KeyEngine {
                                     original,
                                     replacement,
                                     backspaces,
+                                    grapheme_backspaces,
+                                    grapheme_prefix,
                                     target,
                                     target_hkl,
                                     layout_name,
@@ -1339,5 +1434,82 @@ mod tests {
         assert_eq!(act3.original, "ดรสำ");
         assert_eq!(act3.replacement, "file ");
         assert_eq!(act3.backspaces, 4); // ONLY "ดรสำ" deleted; "ส่ง" untouched!
+    }
+
+    #[test]
+    fn terminal_grapheme_backspaces_preserve_preceding_thai_and_space() {
+        assert_eq!(grapheme_backspace_count("เระ้ี"), 3);
+        assert_eq!(grapheme_backspace_count("้ำสส"), 3);
+        assert_eq!(grapheme_backspace_count("ะำห"), 2);
+        assert_eq!(grapheme_backspace_count("สวัสดี"), 4);
+
+        let mut e = KeyEngine::new(Shortcut::Double(164));
+        e.set_auto_modes(true, true);
+        let mut ked = LayoutTable::kedmanee();
+        ked.hkl = 0x1001;
+        e.set_os_layouts(vec![ked]);
+
+        // Regression: "ขึ้น เระ้ีิ" ("ขึ้น github") must send 3 grapheme backspaces in terminals,
+        // NOT 5 (which ate the space and 'น' turning it into "ขึ้github").
+        let mut t = 0u64;
+        for ch in ['ข', 'ึ', '้', 'น'] {
+            e.event_full(65, true, t, 1, true, true, Some(ch), Some(Target::Thai), 0x1001);
+            e.event_full(65, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+            t += 20;
+        }
+        e.event_full(32, true, t, 1, true, true, Some(' '), Some(Target::Thai), 0x1001);
+        e.event_full(32, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+        t += 20;
+        for ch in ['เ', 'ร', 'ะ', '้', 'ี'] {
+            let d = e.event_full(65, true, t, 1, true, true, Some(ch), Some(Target::Thai), 0x1001);
+            assert!(d.auto_action.is_none());
+            e.event_full(65, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+            t += 20;
+        }
+        let fin = e.event_full(66, true, t, 1, true, true, Some('ิ'), Some(Target::Thai), 0x1001);
+        let act = fin.auto_action.expect("should detect github");
+        assert_eq!(act.replacement, "github");
+        assert_eq!(act.backspaces, 5); // GUI codepoint mode
+        assert_eq!(act.grapheme_backspaces, 3); // Terminal grapheme mode: เ, ร, ะ้ี
+        assert_eq!(act.grapheme_prefix, "");
+
+        // Leading combining mark after Space: "ขึ้น ้ำสส" ("ขึ้น hell", live-triggers at 4th char)
+        // In grapheme terminals, " ้ำ" is 1 cluster so backspace deletes the space too -> re-emit " "!
+        e.interrupt();
+        e.event_full(65, true, t, 1, true, true, Some('ข'), Some(Target::Thai), 0x1001);
+        e.event_full(65, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+        t += 20;
+        e.event_full(32, true, t, 1, true, true, Some(' '), Some(Target::Thai), 0x1001);
+        e.event_full(32, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+        t += 20;
+        for ch in ['้', 'ำ', 'ส'] {
+            let d = e.event_full(65, true, t, 1, true, true, Some(ch), Some(Target::Thai), 0x1001);
+            assert!(d.auto_action.is_none());
+            e.event_full(65, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+            t += 20;
+        }
+        let fin2 = e.event_full(76, true, t, 1, true, true, Some('ส'), Some(Target::Thai), 0x1001);
+        let act2 = fin2.auto_action.expect("should detect hell");
+        assert_eq!(act2.replacement, "hell");
+        assert_eq!(act2.backspaces, 3);
+        assert_eq!(act2.grapheme_backspaces, 2); // [ ้ำ], [ส]
+        assert_eq!(act2.grapheme_prefix, " ");
+        e.event_full(76, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+        t += 20;
+
+        // Unspaced attached suffix with leading combining mark: "สวัสดี้ำสส" -> re-emit "ดี" + "hell"
+        e.interrupt();
+        for ch in ['ส', 'ว', 'ั', 'ส', 'ด', 'ี', '้', 'ำ', 'ส'] {
+            let d = e.event_full(65, true, t, 1, true, true, Some(ch), Some(Target::Thai), 0x1001);
+            assert!(d.auto_action.is_none());
+            e.event_full(65, false, t + 5, 1, true, true, None, Some(Target::Thai), 0x1001);
+            t += 20;
+        }
+        let fin3 = e.event_full(76, true, t, 1, true, true, Some('ส'), Some(Target::Thai), 0x1001);
+        let act3 = fin3.auto_action.expect("should detect attached hell");
+        assert_eq!(act3.replacement, "hell");
+        assert_eq!(act3.backspaces, 3);
+        assert_eq!(act3.grapheme_backspaces, 2); // [ดี้ำ], [ส]
+        assert_eq!(act3.grapheme_prefix, "ดี");
     }
 }
